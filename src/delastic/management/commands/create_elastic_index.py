@@ -1,9 +1,21 @@
 """Index the registered Django models in Elasticsearch."""
 
+import argparse
+
 from django.core.exceptions import ImproperlyConfigured
 from django.core.management.base import BaseCommand, CommandError
 
 from delastic.indexer import ModelIndex
+
+
+def _positive_int(value):
+    try:
+        number = int(value)
+    except ValueError:
+        number = 0
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"must be a whole number above 0: {value!r}")
+    return number
 
 
 class Command(BaseCommand):
@@ -24,7 +36,7 @@ class Command(BaseCommand):
         )
         parser.add_argument(
             "--batch-size",
-            type=int,
+            type=_positive_int,
             default=500,
             help="Rows read and documents sent per bulk request (default: 500).",
         )
@@ -33,10 +45,11 @@ class Command(BaseCommand):
         models = list(ModelIndex.registry)
         if options["models"]:
             wanted = {m.lower() for m in options["models"]}
-            models = [m for m in models if m._meta.label_lower in wanted]
-            unknown = wanted - {m._meta.label_lower for m in models}
+            # label_lower keeps the app label's case; compare both lowered
+            models = [m for m in models if m._meta.label.lower() in wanted]
+            unknown = wanted - {m._meta.label.lower() for m in models}
             if unknown:
-                self.stderr.write(
+                raise CommandError(
                     f"No indexer registered for: {', '.join(sorted(unknown))}"
                 )
         failed = 0

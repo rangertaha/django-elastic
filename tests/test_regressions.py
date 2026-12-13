@@ -14,7 +14,7 @@ from delastic import settings as delastic_settings
 from delastic.indexer import ModelIndex
 from delastic.views import SearchView
 from tests.testapp.indexers import MOCK_ES, ArticleIndex
-from tests.testapp.models import Article, FeaturedArticle, Note, ProxyArticle
+from tests.testapp.models import Article, FeaturedArticle, Note, ProxyArticle, Story
 
 
 def _cleanup(*keys):
@@ -285,9 +285,11 @@ def test_filter_on_text_field_matches_instead_of_term(es_client):
     S.as_view()(request).render()
     filters = es_client.search.call_args.kwargs["body"]["query"]["bool"]["filter"]
     # title is a text field: a term query would never match "New York"
-    assert {"match": {"title": {"query": "New York", "operator": "and"}}} in filters
-    # category isn't in the mapping: exact term
-    assert {"term": {"category": "tech"}} in filters
+    assert {
+        "match": {"title": {"query": "New York", "operator": "and", "lenient": True}}
+    } in filters
+    # category isn't in the mapping: the exact value
+    assert {"match": {"category": {"query": "tech", "lenient": True}}} in filters
 
 
 def test_create_mapping_conflict_is_a_command_error(es_client):
@@ -446,10 +448,20 @@ def test_indexers_modules_are_autodiscovered():
 
 
 @pytest.mark.parametrize(
-    ("field", "value"),
-    [("views", "abc"), ("active", "maybe"), ("created", "yesterday")],
+    ("field", "value", "expected"),
+    [
+        ("views", "abc", "abc"),
+        ("views", "12", "12"),
+        ("active", "maybe", "maybe"),
+        ("active", "Yes", True),
+        ("active", "0", False),
+        ("created", "yesterday", "yesterday"),
+    ],
 )
-def test_bad_filter_value_matches_nothing(es_client, field, value):
+def test_filters_are_lenient_matches(es_client, field, value, expected):
+    # Elasticsearch parses the value: one the field can't hold matches
+    # nothing instead of failing the search (checked live in
+    # test_integration.py)
     class S(SearchView):
         indexer = ArticleIndex
         filter_fields = ["views", "active", "created"]
@@ -461,26 +473,9 @@ def test_bad_filter_value_matches_nothing(es_client, field, value):
         view = S()
         view.setup(RequestFactory().get("/", {field: value}))
         body = view.get_queryset().to_dict()
-    assert body["query"]["bool"]["filter"] == [{"match_none": {}}]
-
-
-@pytest.mark.parametrize(
-    ("field", "value", "expected"),
-    [("views", "12", 12), ("active", "true", True), ("active", "0", False)],
-)
-def test_good_filter_values_are_converted(es_client, field, value, expected):
-    class S(SearchView):
-        indexer = ArticleIndex
-        filter_fields = ["views", "active"]
-
-    with mock.patch.dict(
-        ArticleIndex.fields,
-        {"views": {"type": "integer"}, "active": {"type": "boolean"}},
-    ):
-        view = S()
-        view.setup(RequestFactory().get("/", {field: value}))
-        body = view.get_queryset().to_dict()
-    assert body["query"]["bool"]["filter"] == [{"term": {field: expected}}]
+    assert body["query"]["bool"]["filter"] == [
+        {"match": {field: {"query": expected, "lenient": True}}}
+    ]
 
 
 def test_default_template_handles_a_field_named_items(es_client):
@@ -575,3 +570,1098 @@ def test_rows_hidden_by_the_default_manager_are_removed(es_client, bulk):
         manager.model = Article
         ArticleIndex.sync_rows([article.pk])
     assert [(a["_op_type"], a["_id"]) for a in bulk.actions] == [("delete", article.pk)]
+
+
+# --- fifth round -----------------------------------------------------------------
+
+
+def test_init_survives_a_parallel_create(es_client):
+    from elasticsearch import BadRequestError
+    from elasticsearch.dsl import Mapping
+
+    raced = BadRequestError(
+        "resource_already_exists_exception",
+        mock.Mock(status=400),
+        {"error": {"type": "resource_already_exists_exception"}},
+    )
+    with mock.patch.object(Mapping, "save", side_effect=[raced, None]) as save:
+        ArticleIndex.init()
+    assert save.call_count == 2
+
+
+def test_init_reraises_other_errors(es_client):
+    from elasticsearch import BadRequestError
+    from elasticsearch.dsl import Mapping
+
+    conflict = BadRequestError(
+        "illegal_argument_exception",
+        mock.Mock(status=400),
+        {"error": {"type": "illegal_argument_exception"}},
+    )
+    with (
+        mock.patch.object(Mapping, "save", side_effect=conflict),
+        pytest.raises(BadRequestError),
+    ):
+        ArticleIndex.init()
+
+
+# --- fifth round: second independent review --------------------------------------
+
+
+@pytest.mark.django_db
+def test_sync_rows_accepts_string_pks(bulk):
+    a = Article.objects.create(title="a", active=True)
+    b = Article.objects.create(title="b", active=True)
+    assert ArticleIndex.sync_rows([str(a.pk), str(b.pk)]) == (2, 0, [])
+    assert {act["_op_type"] for act in bulk.actions} == {"index"}
+
+
+@pytest.mark.django_db
+def test_clone_in_one_transaction_indexes_both_rows(
+    es_client, django_capture_on_commit_callbacks
+):
+    with django_capture_on_commit_callbacks(execute=True):
+        article = Article.objects.create(title="original", active=True)
+        article.pk = None
+        article.title = "copy"
+        article.save()
+    indexed = sorted(
+        (c.kwargs["id"], c.kwargs["document"]["title"])
+        for c in es_client.index.call_args_list
+    )
+    assert [title for _, title in indexed] == ["original", "copy"]
+
+
+@pytest.mark.django_db
+def test_bulk_errors_from_indexed_queryset_are_logged(
+    bulk, caplog, django_capture_on_commit_callbacks
+):
+    story = Story.objects.create(title="a")
+    bulk.status[story.pk] = 400
+    with django_capture_on_commit_callbacks(execute=True):
+        Story.objects.filter(pk=story.pk).update(title="b")
+    assert "rejected 1 document" in caplog.text
+
+
+def test_custom_clean_id_does_not_overwrite_the_id_field():
+    class NoteIndex(ModelIndex):
+        class Meta:
+            model = Note
+            client = MOCK_ES
+
+        def clean_id(self):
+            return f"note-{self.instance.pk}"
+
+    try:
+        indexer = NoteIndex(Note(pk=7, text="x"))
+        assert indexer.doc_id == "note-7"
+        assert indexer.record["id"] == 7
+    finally:
+        _cleanup(Note)
+
+
+@pytest.mark.django_db
+def test_saving_mti_parent_updates_child_index(
+    es_client, django_capture_on_commit_callbacks
+):
+    class FeaturedIndex(ModelIndex):
+        class Meta:
+            model = FeaturedArticle
+            client = es_client
+            index = "test-featured"
+            fields = ["title", "badge"]
+
+    try:
+        child = FeaturedArticle.objects.create(title="old", active=True)
+        parent = Article.objects.get(pk=child.pk)
+        parent.title = "new"
+        es_client.reset_mock()
+        with django_capture_on_commit_callbacks(execute=True):
+            parent.save()
+        featured = [
+            c.kwargs
+            for c in es_client.index.call_args_list
+            if c.kwargs["index"] == "test-featured"
+        ]
+        assert [k["document"]["title"] for k in featured] == ["new"]
+    finally:
+        _cleanup(FeaturedArticle)
+
+
+@pytest.mark.django_db
+def test_bulk_create_without_pks_warns(
+    bulk, caplog, django_capture_on_commit_callbacks
+):
+    with django_capture_on_commit_callbacks(execute=True):
+        Story.objects.bulk_create([Story(title="a")], ignore_conflicts=True)
+    assert "create_elastic_index" in caplog.text
+
+
+@pytest.mark.django_db
+def test_update_reindexes_rows_that_match_only_by_the_update(
+    bulk, django_capture_on_commit_callbacks
+):
+    from delastic.managers import IndexedQuerySet
+
+    first = Story.objects.create(title="a", published=True)
+    real_read = IndexedQuerySet._read_pks
+    late = []
+
+    def read_then_insert(qs):
+        pks = real_read(qs)
+        if not late:
+            # Another request adds a matching row before the update runs
+            late.append(Story.objects.create(title="late", published=True))
+        return pks
+
+    with (
+        mock.patch.object(IndexedQuerySet, "_read_pks", read_then_insert),
+        django_capture_on_commit_callbacks(execute=True),
+    ):
+        rows = Story.objects.filter(published=True).update(title="x")
+    # Django's update: both rows changed, and both reindexed
+    assert rows == 2
+    assert Story.objects.get(pk=late[0].pk).title == "x"
+    indexed = {a["_id"]: a["_source"]["title"] for a in bulk.actions}
+    assert indexed == {first.pk: "x", late[0].pk: "x"}
+
+
+# --- sixth round: third independent review ---------------------------------------
+
+from tests.testapp.models import Coded, SoftDeleted, Stamped  # noqa: E402
+
+
+@pytest.mark.django_db(databases=["default", "other"])
+def test_update_honours_using(bulk, django_capture_on_commit_callbacks):
+    Story.objects.using("default").create(pk=1, title="default row")
+    Story.objects.using("other").create(pk=1, title="other row")
+    with django_capture_on_commit_callbacks(execute=True, using="other"):
+        Story.objects.using("other").update(title="changed")
+    assert Story.objects.using("default").get(pk=1).title == "default row"
+    assert Story.objects.using("other").get(pk=1).title == "changed"
+    assert bulk.actions[-1]["_source"]["title"] == "changed"
+
+
+@pytest.mark.django_db(databases=["default", "other"])
+def test_bulk_update_honours_using(bulk, django_capture_on_commit_callbacks):
+    Story.objects.using("default").create(pk=1, title="default row")
+    row = Story.objects.using("other").create(pk=1, title="other row")
+    row.title = "changed"
+    with django_capture_on_commit_callbacks(execute=True, using="other"):
+        Story.objects.using("other").bulk_update([row], ["title"])
+    assert Story.objects.using("default").get(pk=1).title == "default row"
+    assert Story.objects.using("other").get(pk=1).title == "changed"
+
+
+@pytest.mark.django_db
+def test_child_only_clean_id_does_not_break_parent_deletes(
+    es_client, django_capture_on_commit_callbacks
+):
+    class FeaturedIndex(ModelIndex):
+        class Meta:
+            model = FeaturedArticle
+            client = es_client
+            index = "test-featured"
+
+        def clean_id(self):
+            return f"{self.instance.badge}-{self.instance.pk}"
+
+    try:
+        child = FeaturedArticle.objects.create(title="t", badge="gold", active=True)
+        with django_capture_on_commit_callbacks(execute=True):
+            Article.objects.get(pk=child.pk).delete()
+        assert not Article.objects.filter(pk=child.pk).exists()
+        deleted = {
+            (c.kwargs["index"], c.kwargs["id"]) for c in es_client.delete.call_args_list
+        }
+        assert ("test-featured", f"gold-{child.pk}") in deleted
+        assert ("test-articles", child.pk) in deleted
+    finally:
+        _cleanup(FeaturedArticle)
+
+
+@pytest.mark.django_db
+def test_changing_a_pk_with_update_reindexes(bulk, django_capture_on_commit_callbacks):
+    class CodedIndex(ModelIndex):
+        class Meta:
+            model = Coded
+            client = MOCK_ES
+            index = "coded"
+
+    try:
+        Coded.objects.create(code="old", name="n")
+        with django_capture_on_commit_callbacks(execute=True):
+            Coded.objects.filter(code="old").update(code="new")
+        ops = sorted((a["_op_type"], a["_id"]) for a in bulk.actions)
+        assert ops == [("delete", "old"), ("index", "new")]
+    finally:
+        _cleanup(Coded)
+
+
+@pytest.mark.django_db
+def test_soft_delete_with_filtering_base_manager(
+    es_client, bulk, django_capture_on_commit_callbacks
+):
+    class SoftIndex(ModelIndex):
+        class Meta:
+            model = SoftDeleted
+            client = es_client
+            index = "soft"
+
+    try:
+        row = SoftDeleted.objects.create(title="x")
+        es_client.reset_mock()
+        row.deleted = True
+        with django_capture_on_commit_callbacks(execute=True):
+            row.save()
+        es_client.delete.assert_called_once()
+
+        with django_capture_on_commit_callbacks(execute=True):
+            restored = SoftDeleted.all_objects.filter(deleted=True).update(
+                deleted=False
+            )
+        assert restored == 1
+        assert ("index", row.pk) in [(a["_op_type"], a["_id"]) for a in bulk.actions]
+    finally:
+        _cleanup(SoftDeleted)
+
+
+def test_ordering_string_and_get_ordering(es_client):
+    class ByString(SearchView):
+        indexer = ArticleIndex
+        ordering = "-created"
+
+    class ByMethod(SearchView):
+        indexer = ArticleIndex
+
+        def get_ordering(self):
+            return ["title.raw"]
+
+    for view_cls, expected in [
+        (ByString, [{"created": {"order": "desc"}}]),
+        (ByMethod, ["title.raw"]),
+    ]:
+        view = view_cls()
+        view.setup(RequestFactory().get("/"))
+        assert view.get_queryset().to_dict()["sort"] == expected
+
+
+def test_null_non_date_timestamp_field_is_left_alone():
+    class StampedIndex(ModelIndex):
+        class Meta:
+            model = Stamped
+            client = MOCK_ES
+
+    try:
+        assert (
+            StampedIndex(Stamped(pk=1, timestamp=None)).document()["timestamp"] is None
+        )
+        assert StampedIndex(Stamped(pk=1, timestamp=5)).document()["timestamp"] == 5
+    finally:
+        _cleanup(Stamped)
+
+
+@pytest.mark.django_db
+def test_model_names_match_case_insensitively(bulk):
+    with mock.patch.object(Article._meta, "app_label", "TestApp"):
+        out, err = StringIO(), StringIO()
+        call_command("create_elastic_index", "TestApp.Article", stdout=out, stderr=err)
+    assert "Indexing:" in out.getvalue()
+    assert err.getvalue() == ""
+
+
+# --- seventh round: fourth independent review -------------------------------------
+
+
+@pytest.mark.django_db
+def test_update_keeps_the_querysets_filter(bulk, django_capture_on_commit_callbacks):
+    from django.db import models
+
+    from delastic.managers import IndexedQuerySet
+
+    claimed = Story.objects.create(title="a", published=False)
+    taken = Story.objects.create(title="b", published=False)
+    real_read = IndexedQuerySet._read_pks
+
+    def read_then_take(qs):
+        pks = real_read(qs)
+        # Another worker claims a row between the read and the update
+        models.QuerySet(Story).filter(pk=taken.pk).update(published=True)
+        return pks
+
+    with (
+        mock.patch.object(IndexedQuerySet, "_read_pks", read_then_take),
+        django_capture_on_commit_callbacks(execute=True),
+    ):
+        rows = Story.objects.filter(published=False).update(title="claimed")
+    assert rows == 1
+    assert Story.objects.get(pk=claimed.pk).title == "claimed"
+    assert Story.objects.get(pk=taken.pk).title == "b"
+
+
+@pytest.mark.django_db
+def test_update_can_use_annotations(bulk, django_capture_on_commit_callbacks):
+    from django.db.models import F
+    from django.db.models.functions import Upper
+
+    row = Story.objects.create(title="abc", published=True)
+    with django_capture_on_commit_callbacks(execute=True):
+        Story.objects.annotate(upper=Upper("title")).update(title=F("upper"))
+    assert Story.objects.get(pk=row.pk).title == "ABC"
+    assert bulk.actions[-1]["_source"]["title"] == "ABC"
+
+
+@pytest.mark.django_db
+def test_update_refuses_slices_and_unions():
+    from django.db import NotSupportedError
+
+    Story.objects.create(title="a")
+    with pytest.raises(TypeError):
+        Story.objects.all()[:1].update(title="x")
+    with pytest.raises(NotSupportedError):
+        Story.objects.filter(pk=1).union(Story.objects.all()).update(title="x")
+    assert Story.objects.get().title == "a"
+
+
+@pytest.mark.django_db
+def test_update_without_indexers_is_one_query(django_assert_num_queries):
+    Coded.objects.bulk_create([Coded(code=str(i), name="n") for i in range(1500)])
+    with django_assert_num_queries(1):
+        assert Coded.objects.update(name="m") == 1500
+
+
+@pytest.mark.django_db
+def test_one_failing_clean_id_does_not_skip_the_other_deletes(
+    es_client, caplog, django_capture_on_commit_callbacks
+):
+    class BrokenProxyIndex(ModelIndex):
+        class Meta:
+            model = ProxyArticle
+            client = es_client
+            index = "test-broken-proxy"
+
+        def clean_id(self):
+            raise RuntimeError("boom")
+
+    try:
+        row = Article.objects.create(title="t", active=True)
+        pk = row.pk
+        with django_capture_on_commit_callbacks(execute=True):
+            row.delete()
+        deleted = [
+            (c.kwargs["index"], c.kwargs["id"]) for c in es_client.delete.call_args_list
+        ]
+        assert deleted == [("test-articles", pk)]
+        assert "BrokenProxyIndex" in caplog.text
+    finally:
+        _cleanup(ProxyArticle)
+
+
+@pytest.mark.django_db
+def test_pk_change_with_custom_clean_id_warns(
+    bulk, caplog, django_capture_on_commit_callbacks
+):
+    class CodedIndex(ModelIndex):
+        class Meta:
+            model = Coded
+            client = MOCK_ES
+            index = "coded"
+
+        def clean_id(self):
+            return f"coded-{self.instance.pk}"
+
+    try:
+        Coded.objects.create(code="old", name="n")
+        with django_capture_on_commit_callbacks(execute=True):
+            Coded.objects.filter(code="old").update(code="new")
+        assert [(a["_op_type"], a["_id"]) for a in bulk.actions] == [
+            ("index", "coded-new")
+        ]
+        assert "overrides clean_id" in caplog.text
+    finally:
+        _cleanup(Coded)
+
+
+@pytest.mark.django_db
+def test_id_field_without_a_model_id_is_the_document_id():
+    from elasticsearch.dsl import Keyword
+
+    class CodedIndex(ModelIndex):
+        id = Keyword()
+
+        class Meta:
+            model = Coded
+            client = MOCK_ES
+            index = "coded"
+
+    try:
+        row = Coded.objects.create(code="k1", name="n")
+        assert CodedIndex(row).record["id"] == "k1"
+    finally:
+        _cleanup(Coded)
+
+
+@pytest.mark.django_db
+def test_unmapped_timestamp_field_still_gets_an_indexing_time():
+    import datetime
+
+    class StampedIndex(ModelIndex):
+        class Meta:
+            model = Stamped
+            client = MOCK_ES
+            index = "stamped"
+            exclude = ["timestamp"]
+
+    try:
+        row = Stamped.objects.create(timestamp=5)
+        stamp = StampedIndex(row).document()["timestamp"]
+        assert isinstance(stamp, datetime.datetime)
+    finally:
+        _cleanup(Stamped)
+
+
+# --- eighth round: fifth independent review ---------------------------------------
+
+from tests.testapp.models import Pair, Plain  # noqa: E402
+
+
+@pytest.mark.django_db
+def test_keep_parents_delete_keeps_the_parents_documents(
+    es_client, django_capture_on_commit_callbacks
+):
+    class FeaturedIndex(ModelIndex):
+        class Meta:
+            model = FeaturedArticle
+            client = es_client
+            index = "test-featured"
+
+    try:
+        child = FeaturedArticle.objects.create(title="t", badge="gold", active=True)
+        pk = child.pk
+        with django_capture_on_commit_callbacks(execute=True):
+            child.delete(keep_parents=True)
+        assert Article.objects.filter(pk=pk).exists()
+        deleted = [c.kwargs["index"] for c in es_client.delete.call_args_list]
+        assert deleted == ["test-featured"]
+
+        # Without keep_parents both rows go, and both documents with them
+        other = FeaturedArticle.objects.create(title="u", badge="gold", active=True)
+        es_client.reset_mock()
+        with django_capture_on_commit_callbacks(execute=True):
+            other.delete()
+        deleted = sorted(c.kwargs["index"] for c in es_client.delete.call_args_list)
+        assert deleted == ["test-articles", "test-featured"]
+    finally:
+        _cleanup(FeaturedArticle)
+
+
+@pytest.mark.django_db
+def test_composite_pk_document_ids(bulk, django_capture_on_commit_callbacks):
+    class PairIndex(ModelIndex):
+        class Meta:
+            model = Pair
+            client = MOCK_ES
+            index = "pairs"
+
+    try:
+        Pair.objects.create(a=1, b="x,y", name="n")
+        Pair.objects.create(a=1, b="z", name="n")
+        with django_capture_on_commit_callbacks(execute=True):
+            Pair.objects.filter(a=1).update(name="m")
+        ids = sorted(a["_id"] for a in bulk.actions)
+        assert ids == ['[1, "x,y"]', '[1, "z"]']
+
+        # prune reads them back: only the document of a missing row goes
+        hits = [{"_id": i} for i in [*ids, '[2, "gone"]', "not json"]]
+        bulk.actions.clear()
+        with mock.patch("delastic.indexer.scan", return_value=iter(hits)):
+            removed, errors = PairIndex.prune()
+        assert (removed, errors) == (2, [])
+        assert sorted(a["_id"] for a in bulk.actions) == ['[2, "gone"]', "not json"]
+    finally:
+        _cleanup(Pair)
+
+
+@pytest.mark.django_db
+def test_update_clears_the_result_cache(bulk):
+    qs = Story.objects.all()
+    Story.objects.create(title="old")
+    assert [s.title for s in qs] == ["old"]
+    qs.update(title="new")
+    assert [s.title for s in qs] == ["new"]
+
+
+@pytest.mark.django_db
+def test_update_with_no_rows_still_checks_its_arguments():
+    from django.core.exceptions import FieldDoesNotExist
+
+    with pytest.raises(FieldDoesNotExist):
+        Story.objects.filter(title="nothing").update(nosuch=1)
+
+
+def test_meta_of_an_indexer_can_be_subclassed():
+    class Base(ModelIndex):
+        class Meta:
+            model = Plain
+            client = MOCK_ES
+            index = "base"
+
+    try:
+
+        class Renamed(Base):
+            class Meta(Base.Meta):
+                index = "renamed"
+
+        assert (Renamed._meta.index, Renamed._meta.model) == ("renamed", Plain)
+    finally:
+        _cleanup(Plain)
+
+
+@pytest.mark.parametrize(
+    ("conf", "expected"),
+    [
+        ({"hosts": ["http://es1"]}, "http://es1:9200"),
+        ({"hosts": ["http://es1"], "port": 9201}, "http://es1:9201"),
+        ({"hosts": ["https://es1"]}, "https://es1"),
+        ({"hosts": ["https://es1"], "port": 9201}, "https://es1:9201"),
+        ({"hosts": ["http://u:p@es1/base"]}, "http://u:p@es1:9200/base"),
+        ({"hosts": ["http://[::1]"]}, "http://[::1]:9200"),
+        ({"hosts": ["es1:9201/"]}, "http://es1:9201"),
+        ({"hosts": ["u:p@es1:9201"]}, "http://u:p@es1:9201"),
+        ({"hosts": ["u:p@es1"]}, "http://u:p@es1:9200"),
+        ({"hosts": ["u:p@es1"], "scheme": "https"}, "https://u:p@es1:9200"),
+    ],
+)
+def test_url_hosts_without_a_port(conf, expected):
+    from delastic.settings import elastic_hosts
+
+    with override_settings(DJANGO_ELASTIC=conf):
+        assert elastic_hosts() == [expected]
+
+
+# --- ninth round: sixth independent review ----------------------------------------
+
+from tests.testapp.models import Priced, Profile  # noqa: E402
+
+
+def test_unpaginated_search_view_fetches_more_than_ten(es_client):
+    class S(SearchView):
+        indexer = ArticleIndex
+        paginate_by = None
+
+    es_client.search.return_value = mock.Mock(
+        body={"hits": {"total": {"value": 0}, "hits": []}}
+    )
+    S.as_view()(RequestFactory().get("/")).render()
+    assert es_client.search.call_args.kwargs["body"]["size"] == S.max_results
+
+
+def test_cloud_id_in_options():
+    from delastic.indexer import default_client
+
+    conf = {"options": {"cloud_id": "x:" + "YQ==", "api_key": "k"}}
+    with (
+        override_settings(DJANGO_ELASTIC=conf),
+        mock.patch("delastic.indexer.Elasticsearch") as client,
+    ):
+        default_client()
+    client.assert_called_once_with(cloud_id="x:YQ==", api_key="k")
+
+
+def test_float_fields_are_doubles():
+    from tests.testapp.models import Typed
+
+    class TypedIndex(ModelIndex):
+        class Meta:
+            model = Typed
+            client = MOCK_ES
+
+    try:
+        assert TypedIndex.fields["ratio"] == {"type": "double"}
+    finally:
+        _cleanup(Typed)
+
+
+@pytest.mark.django_db
+def test_decimal_pk_has_one_document_id(bulk, django_capture_on_commit_callbacks):
+    from decimal import Decimal
+
+    class PricedIndex(ModelIndex):
+        class Meta:
+            model = Priced
+            client = MOCK_ES
+            index = "priced"
+
+    try:
+        MOCK_ES.reset_mock()
+        with django_capture_on_commit_callbacks(execute=True):
+            row = Priced.objects.create(code=Decimal("1.50"), name="a")
+        with django_capture_on_commit_callbacks(execute=True):
+            Priced.objects.filter(pk=row.pk).update(name="b")
+        assert MOCK_ES.index.call_args.kwargs["id"] == "1.5"
+        assert [a["_id"] for a in bulk.actions] == ["1.5"]
+        # A delete through an instance built with another spelling
+        with django_capture_on_commit_callbacks(execute=True):
+            Priced(code=Decimal("1.500")).delete()
+        assert MOCK_ES.delete.call_args.kwargs["id"] == "1.5"
+    finally:
+        _cleanup(Priced)
+
+
+@pytest.mark.django_db
+def test_update_moving_a_one_to_one_pk_to_an_instance(
+    bulk, django_capture_on_commit_callbacks
+):
+    class ProfileIndex(ModelIndex):
+        class Meta:
+            model = Profile
+            client = MOCK_ES
+            index = "profiles"
+
+    try:
+        first, second = Plain.objects.create(), Plain.objects.create()
+        Profile.objects.create(owner=first, bio="x")
+        with django_capture_on_commit_callbacks(execute=True):
+            Profile.objects.filter(pk=first.pk).update(owner=second)
+        ops = sorted((a["_op_type"], a["_id"]) for a in bulk.actions)
+        assert ops == [("delete", first.pk), ("index", second.pk)]
+    finally:
+        _cleanup(Profile)
+
+
+@pytest.mark.parametrize("size", ["0", "-3", "x"])
+def test_batch_size_must_be_positive(size):
+    with pytest.raises(CommandError, match="batch_size|batch-size"):
+        call_command("create_elastic_index", "--batch-size", size, stdout=StringIO())
+
+
+# --- tenth round: seventh independent review --------------------------------------
+
+from tests.testapp.models import Book, Leaflet, Shelf  # noqa: E402
+
+
+@pytest.mark.django_db
+def test_uuid_pk_deleted_through_a_hex_string(
+    es_client, django_capture_on_commit_callbacks
+):
+    import uuid
+
+    from tests.testapp.models import Token
+
+    class TokenIndex(ModelIndex):
+        class Meta:
+            model = Token
+            client = es_client
+            index = "tokens"
+
+    try:
+        key = uuid.uuid4()
+        Token.objects.create(key=key)
+        with django_capture_on_commit_callbacks(execute=True):
+            Token(key=key.hex).delete()
+        assert es_client.delete.call_args.kwargs["id"] == str(key)
+    finally:
+        _cleanup(Token)
+
+
+@pytest.mark.django_db
+def test_reverse_foreign_key_add_is_reindexed(bulk, django_capture_on_commit_callbacks):
+    from elasticsearch.dsl import Integer
+
+    class BookIndex(ModelIndex):
+        shelf_id = Integer()
+
+        class Meta:
+            model = Book
+            client = MOCK_ES
+            index = "books"
+
+    try:
+        shelf = Shelf.objects.create()
+        book = Book.objects.create(title="b")
+        with django_capture_on_commit_callbacks(execute=True):
+            shelf.book_set.add(book)
+        assert bulk.actions[-1]["_source"]["shelf_id"] == shelf.pk
+    finally:
+        _cleanup(Book)
+
+
+def test_plain_base_manager_with_foreign_key_warns():
+    from delastic.checks import check_base_managers
+
+    class LeafletIndex(ModelIndex):
+        class Meta:
+            model = Leaflet
+            client = MOCK_ES
+            index = "leaflets"
+
+    class BookIndex(ModelIndex):
+        class Meta:
+            model = Book
+            client = MOCK_ES
+            index = "books"
+
+    try:
+        warnings = check_base_managers()
+        assert [(w.id, w.obj) for w in warnings] == [("delastic.W001", Leaflet)]
+    finally:
+        _cleanup(Leaflet, Book)
+
+
+def test_index_signals_are_sent_by_the_indexer_class(es_client):
+    from delastic.signals import post_index
+
+    received = []
+
+    def handler(sender, instance, indexer, **kwargs):
+        received.append((sender, indexer))
+
+    post_index.connect(handler, sender=ArticleIndex)
+    try:
+        indexer = ArticleIndex(Article(pk=1, title="t"))
+        indexer.save()
+    finally:
+        post_index.disconnect(handler, sender=ArticleIndex)
+    assert received == [(ArticleIndex, indexer)]
+
+
+def test_missing_index_is_created_with_its_mapping_before_a_write(es_client):
+    from delastic import indexer as indexer_module
+
+    indexer_module._known_indexes.clear()
+    es_client.indices.exists.return_value = False
+    with mock.patch.object(ArticleIndex, "init") as init:
+        ArticleIndex(Article(pk=1, title="t")).save()
+        ArticleIndex(Article(pk=2, title="u")).save()
+    init.assert_called_once_with()  # checked once per process
+    indexer_module._known_indexes.clear()
+
+
+@pytest.mark.django_db
+def test_empty_string_pk_is_reported_not_indexed(bulk, caplog):
+    class CodedIndex(ModelIndex):
+        class Meta:
+            model = Coded
+            client = MOCK_ES
+            index = "coded"
+
+    try:
+        row = Coded.objects.create(code="", name="n")
+        MOCK_ES.reset_mock()
+        CodedIndex(row).save()
+        MOCK_ES.index.assert_not_called()
+        assert "empty document id" in caplog.text
+        _, _, errors = CodedIndex.bulk_update([row])
+        assert bulk.actions == [] and len(errors) == 1
+    finally:
+        _cleanup(Coded)
+
+
+def test_meta_fields_all():
+    class AllIndex(ModelIndex):
+        class Meta:
+            model = Plain
+            client = MOCK_ES
+            fields = "__all__"
+
+    try:
+        assert set(AllIndex.fields) >= {"id", "name"}
+    finally:
+        _cleanup(Plain)
+
+
+# --- eleventh round: eighth independent review ------------------------------------
+
+
+@pytest.mark.django_db
+def test_composite_pk_parts_are_normalised(
+    bulk, es_client, django_capture_on_commit_callbacks
+):
+    class PairIndex(ModelIndex):
+        class Meta:
+            model = Pair
+            client = es_client
+            index = "pairs"
+
+    try:
+        row = Pair.objects.create(a="3", b="z", name="n")
+        indexed, deleted, _ = PairIndex.sync_rows([("3", "z")])
+        assert (indexed, deleted) == (1, 0)
+        assert [a["_id"] for a in bulk.actions] == ['[3, "z"]']
+        with django_capture_on_commit_callbacks(execute=True):
+            row.delete()
+        assert es_client.delete.call_args.kwargs["id"] == '[3, "z"]'
+    finally:
+        _cleanup(Pair)
+
+
+@override_settings(USE_TZ=True, TIME_ZONE="Europe/Paris")
+def test_datetime_pk_ids_are_utc():
+    import datetime
+
+    from delastic.indexer import doc_id_for
+
+    utc = datetime.datetime(2024, 1, 1, 10, tzinfo=datetime.UTC)
+    paris = datetime.datetime(
+        2024, 1, 1, 12, tzinfo=datetime.timezone(datetime.timedelta(hours=2))
+    )
+    naive = datetime.datetime(2024, 1, 1, 11)  # Paris is UTC+1 in January
+    assert doc_id_for(utc) == doc_id_for(paris) == doc_id_for(naive) == str(utc)
+
+
+def test_search_view_without_an_index_lists_nothing(es_client):
+    from elasticsearch import NotFoundError
+
+    error = NotFoundError(
+        "index_not_found_exception",
+        mock.Mock(status=404),
+        {"error": {"type": "index_not_found_exception"}},
+    )
+    es_client.count.side_effect = error
+    es_client.search.side_effect = error
+
+    class S(SearchView):
+        indexer = ArticleIndex
+
+    response = S.as_view()(RequestFactory().get("/", {"q": "x"}))
+    response.render()
+    assert response.status_code == 200
+    assert response.context_data["paginator"].count == 0
+
+    class Unpaginated(S):
+        paginate_by = None
+
+    response = Unpaginated.as_view()(RequestFactory().get("/"))
+    response.render()
+    assert list(response.context_data["hits"]) == []
+
+
+# --- twelfth round: ninth independent review --------------------------------------
+
+
+@pytest.mark.django_db
+def test_update_changing_part_of_a_composite_pk(
+    bulk, django_capture_on_commit_callbacks
+):
+    class PairIndex(ModelIndex):
+        class Meta:
+            model = Pair
+            client = MOCK_ES
+            index = "pairs"
+
+    try:
+        Pair.objects.create(a=1, b="x y", name="n")
+        with django_capture_on_commit_callbacks(execute=True):
+            Pair.objects.filter(a=1).update(a=2)
+        ops = sorted((a["_op_type"], a["_id"]) for a in bulk.actions)
+        assert ops == [("delete", '[1, "x y"]'), ("index", '[2, "x y"]')]
+    finally:
+        _cleanup(Pair)
+
+
+@override_settings(USE_TZ=True, TIME_ZONE="America/Chicago")
+def test_naive_datetime_pk_uses_the_default_time_zone():
+    import datetime
+
+    from django.utils import timezone
+
+    from delastic.indexer import doc_id_for
+
+    naive = datetime.datetime(2024, 1, 1, 12)
+    with timezone.override("America/New_York"):
+        assert doc_id_for(naive) == "2024-01-01 18:00:00+00:00"
+
+
+@pytest.mark.django_db
+def test_sync_row_takes_a_composite_document_id(bulk, es_client):
+    class PairIndex(ModelIndex):
+        class Meta:
+            model = Pair
+            client = es_client
+            index = "pairs"
+
+    try:
+        Pair.objects.create(a=1, b="x", name="n")
+        PairIndex.sync_row('[1, "x"]')
+        assert es_client.index.call_args.kwargs["id"] == '[1, "x"]'
+    finally:
+        _cleanup(Pair)
+
+
+@pytest.mark.parametrize(
+    ("conf", "expected"),
+    [
+        ({"hosts": ["es1"], "port": None}, "http://es1:9200"),
+        ({"hosts": ["es1/prefix"]}, "http://es1:9200/prefix"),
+        ({"hosts": ["es1:9201/prefix/"]}, "http://es1:9201/prefix"),
+        ({"hosts": [" es1 "]}, "http://es1:9200"),
+    ],
+)
+def test_host_paths_and_null_port(conf, expected):
+    from delastic.settings import elastic_hosts
+
+    with override_settings(DJANGO_ELASTIC=conf):
+        assert elastic_hosts() == [expected]
+
+
+def test_w001_ignores_hidden_reverse_relations():
+    from django.db import models
+
+    from delastic.checks import check_base_managers
+    from delastic.managers import IndexedManager
+
+    class Hidden(models.Model):
+        shelf = models.ForeignKey(Shelf, on_delete=models.CASCADE, related_name="+")
+        objects = IndexedManager()
+
+        class Meta:
+            app_label = "testapp"
+
+    class HiddenIndex(ModelIndex):
+        class Meta:
+            model = Hidden
+            client = MOCK_ES
+            index = "hidden"
+
+    try:
+        assert check_base_managers() == []
+    finally:
+        _cleanup(Hidden)
+
+
+# --- thirteenth round: tenth independent review -----------------------------------
+
+
+@pytest.mark.django_db
+@pytest.mark.filterwarnings("ignore:DateTimeField .* received a naive datetime")
+def test_bulk_create_with_naive_datetime_pks_is_indexed(bulk):
+    import datetime
+
+    from tests.testapp.models import Event
+
+    class EventIndex(ModelIndex):
+        class Meta:
+            model = Event
+            client = MOCK_ES
+            index = "events"
+
+    try:
+        with override_settings(USE_TZ=True):
+            Event.objects.create(at=datetime.datetime(2024, 1, 1, 12), name="a")
+            bulk.actions.clear()
+            indexed, deleted, _ = EventIndex.sync_rows(["2024-01-01 12:00"])
+        assert (indexed, deleted) == (1, 0)
+        assert [a["_op_type"] for a in bulk.actions] == ["index"]
+    finally:
+        _cleanup(Event)
+
+
+def test_paginator_counts_post_filtered_hits(es_client):
+    from delastic.views import SearchPaginator
+
+    es_client.search.return_value = mock.Mock(
+        body={"hits": {"total": {"value": 5, "relation": "eq"}, "hits": []}}
+    )
+    search = ArticleIndex.search().post_filter("term", active=True)
+    assert SearchPaginator(search, 10).count == 5
+    es_client.count.assert_not_called()
+    body = es_client.search.call_args.kwargs["body"]
+    assert body["size"] == 0 and body["track_total_hits"] is True
+
+
+@pytest.mark.django_db(databases=["default", "other"])
+def test_sync_and_prune_read_the_write_database(bulk):
+    Story.objects.using("other").create(pk=7, title="only on other")
+    with mock.patch("delastic.indexer.router.db_for_write", return_value="other"):
+        from tests.testapp.indexers import StoryIndex
+
+        indexed, _, _ = StoryIndex.sync_rows([7])
+    assert indexed == 1
+
+
+# --- fourteenth round: eleventh independent review --------------------------------
+
+
+@pytest.mark.django_db
+def test_update_across_a_to_many_relation_updates_each_row_once(bulk):
+    from django.db import connection
+    from django.db.models import F, Value
+    from django.db.models.functions import Concat
+
+    from tests.testapp.models import Part
+
+    stories = [Story.objects.create(title=f"s{i}") for i in range(5)]
+    for _ in range(2):  # interleaved, so each story's repeats are apart
+        for story in stories:
+            Part.objects.create(story=story)
+    # Small statements, so a repeated pk would fall into two of them
+    with mock.patch.object(
+        type(connection.features),
+        "max_query_params",
+        new_callable=mock.PropertyMock,
+        return_value=4,
+    ):
+        rows = (
+            Story.objects.filter(part__id__gt=0)
+            .order_by("part__id")
+            .update(title=Concat(F("title"), Value("!")))
+        )
+    assert rows == 5
+    assert sorted(Story.objects.values_list("title", flat=True)) == [
+        f"s{i}!" for i in range(5)
+    ]
+
+
+@pytest.mark.django_db
+def test_prune_removes_other_spellings_of_live_ids(bulk):
+    from decimal import Decimal
+
+    class PricedIndex(ModelIndex):
+        class Meta:
+            model = Priced
+            client = MOCK_ES
+            index = "priced"
+
+    try:
+        Priced.objects.create(code=Decimal("1.50"))
+        hits = [{"_id": "1.5"}, {"_id": "1.50"}]
+        with mock.patch("delastic.indexer.scan", return_value=iter(hits)):
+            removed, _ = PricedIndex.prune()
+        assert removed == 1
+        assert [a["_id"] for a in bulk.actions] == ["1.50"]
+    finally:
+        _cleanup(Priced)
+
+
+def test_unsaved_instances_have_no_document_id(bulk):
+    from tests.testapp.indexers import StoryIndex
+
+    assert StoryIndex(Story(title="x")).doc_id is None
+    _, _, errors = ArticleIndex.bulk_update([Article(title="a"), Article(title="b")])
+    assert bulk.actions == [] and len(errors) == 2
+
+
+# --- fifteenth round: twelfth independent review ----------------------------------
+
+
+@pytest.mark.django_db
+def test_bulk_update_within_the_databases_parameter_limit(
+    bulk, django_capture_on_commit_callbacks
+):
+    from django.db import connection
+
+    stories = [Story.objects.create(title="a") for _ in range(100)]
+    for story in stories:
+        story.title = "b"
+    with (
+        mock.patch.object(
+            type(connection.features),
+            "max_query_params",
+            new_callable=mock.PropertyMock,
+            return_value=200,
+        ),
+        django_capture_on_commit_callbacks(execute=True),
+    ):
+        Story.objects.bulk_update(stories, ["title"])
+    assert set(Story.objects.values_list("title", flat=True)) == {"b"}
+    assert len({a["_id"] for a in bulk.actions}) == 100

@@ -15,7 +15,7 @@
             <div class="media">
                 <div class="media-body">
                     <h4 class="media-heading">
-                        <a href="{{ article.url }}">{{ article.title }}</a>
+                        {% if article.url %}<a href="{{ article.url }}">{{ article.title }}</a>{% else %}{{ article.title }}{% endif %}
                     </h4>
                     {{ article.desc|striptags|truncatechars:500 }}
                 </div>

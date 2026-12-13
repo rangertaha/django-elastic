@@ -1,6 +1,7 @@
 """Fetch RSS feeds and store their entries as ``Article`` rows."""
 
 import os
+from urllib.parse import urlsplit
 
 import feedparser
 from dateutil import parser as tparser
@@ -34,6 +35,8 @@ class Command(BaseCommand):
             for entry in parse.entries:
                 title = getattr(entry, "title", None)
                 url = getattr(entry, "link", None)
+                if url and urlsplit(url).scheme not in ("http", "https"):
+                    url = None  # e.g. javascript: from an untrusted feed
                 desc = getattr(entry, "description", None)
                 if not desc:
                     desc = getattr(entry, "summary", None)

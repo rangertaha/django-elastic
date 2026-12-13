@@ -62,18 +62,22 @@ class TestCreateElasticIndex:
 
     def test_limit_to_named_models(self, bulk):
         Article.objects.create(title="x")
-        out, err = StringIO(), StringIO()
-        call_command(
-            "create_elastic_index",
-            "testapp.article",
-            "testapp.plain",
-            stdout=out,
-            stderr=err,
-        )
-
+        out = StringIO()
+        call_command("create_elastic_index", "testapp.article", stdout=out)
         assert "Indexing: 1 - Article" in out.getvalue()
-        assert "testapp.plain" in err.getvalue()
         assert len(bulk.actions) == 1
+
+    def test_unknown_model_is_an_error(self, bulk):
+        Article.objects.create(title="x")
+        with pytest.raises(CommandError, match="testapp.plain"):
+            call_command(
+                "create_elastic_index",
+                "testapp.article",
+                "testapp.plain",
+                stdout=StringIO(),
+            )
+        # Nothing is indexed when a label is wrong
+        assert bulk.actions == []
 
 
 class TestCreateElasticMapping:

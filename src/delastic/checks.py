@@ -43,3 +43,42 @@ def check_shared_indexes(app_configs=None, **kwargs):
                 )
             )
     return errors
+
+
+@checks.register()
+def check_base_managers(app_configs=None, **kwargs):
+    """A reverse foreign key's ``add()`` and ``set()`` update rows through
+    the model's base manager, so an ``IndexedManager`` default manager alone
+    doesn't see them."""
+    from .managers import IndexedQuerySet
+
+    warnings = []
+    for model in {m._meta.concrete_model for m in ModelIndex.registry}:
+        has_foreign_key = any(
+            field.many_to_one
+            and field.concrete
+            # related_name="+": no reverse manager, so no add()/set()
+            and not (field.remote_field.related_name or "").endswith("+")
+            for field in model._meta.fields
+        )
+        if not has_foreign_key:
+            continue
+        default = model._default_manager.get_queryset()
+        base = model._base_manager.get_queryset()
+        if isinstance(default, IndexedQuerySet) and not isinstance(
+            base, IndexedQuerySet
+        ):
+            warnings.append(
+                checks.Warning(
+                    f"{model._meta.label} uses IndexedManager, but its base "
+                    "manager doesn't: rows changed through a reverse foreign "
+                    "key's add() or set() won't be reindexed.",
+                    hint=(
+                        "Add an unfiltered IndexedManager and name it in "
+                        "Meta.base_manager_name."
+                    ),
+                    obj=model,
+                    id="delastic.W001",
+                )
+            )
+    return warnings

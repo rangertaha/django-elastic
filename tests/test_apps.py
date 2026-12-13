@@ -1,5 +1,6 @@
 """Tests for app config loading and package imports."""
 
+import pytest
 from django.apps import apps
 
 
@@ -12,15 +13,27 @@ def test_app_config_is_loaded():
 def test_receivers_connected_on_ready():
     from django.db.models.signals import post_delete, post_save
 
-    from delastic.tasks import es_delete_instance, es_index_instance
+    from delastic.tasks import es_index_instance
+    from tests.testapp.models import Article, Plain, ProxyArticle
 
-    for signal, receiver, uid in (
-        (post_save, es_index_instance, "delastic.es_index_instance"),
-        (post_delete, es_delete_instance, "delastic.es_delete_instance"),
-    ):
-        # disconnect() reports whether the receiver was connected
-        assert signal.disconnect(dispatch_uid=uid)
-        signal.connect(receiver, dispatch_uid=uid)
+    # disconnect() reports whether the receiver was connected
+    assert post_save.disconnect(dispatch_uid="delastic.es_index_instance")
+    post_save.connect(es_index_instance, dispatch_uid="delastic.es_index_instance")
+
+    # Deletes only for indexed models (and their proxies), so the others
+    # keep Django's fast deletes
+    assert post_delete.has_listeners(Article)
+    assert post_delete.has_listeners(ProxyArticle)
+    assert not post_delete.has_listeners(Plain)
+
+
+@pytest.mark.django_db
+def test_unindexed_models_keep_fast_deletes(django_assert_num_queries):
+    from tests.testapp.models import Measured
+
+    Measured.objects.bulk_create([Measured() for _ in range(50)])
+    with django_assert_num_queries(1):
+        Measured.objects.all().delete()
 
 
 def test_version_exposed():

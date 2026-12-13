@@ -1,15 +1,15 @@
 """Search view backed by an indexer's Elasticsearch index."""
 
-from datetime import date, datetime
 from functools import cached_property
 
 from django.core.exceptions import ImproperlyConfigured
 from django.core.paginator import Paginator
+from django.http import HttpResponseBadRequest
 from django.views.generic import ListView
+from elasticsearch import BadRequestError, NotFoundError
 from elasticsearch.dsl import Q
 
-_INTEGER_TYPES = {"integer", "long", "short", "byte", "unsigned_long"}
-_FLOAT_TYPES = {"float", "double", "half_float", "scaled_float"}
+# Spellings a boolean filter accepts, besides Elasticsearch's own true/false
 _BOOLEANS = {
     "true": True,
     "1": True,
@@ -20,26 +20,6 @@ _BOOLEANS = {
     "no": False,
     "off": False,
 }
-
-
-def _coerce(field_type, value):
-    """Convert a query-string value for a field type; ValueError if it
-    can't be one."""
-    if field_type in _INTEGER_TYPES:
-        return int(value)
-    if field_type in _FLOAT_TYPES:
-        return float(value)
-    if field_type == "boolean":
-        try:
-            return _BOOLEANS[value.lower()]
-        except KeyError:
-            raise ValueError(value) from None
-    if field_type == "date":
-        try:
-            date.fromisoformat(value)
-        except ValueError:
-            datetime.fromisoformat(value)
-    return value
 
 
 class SearchPaginator(Paginator):
@@ -54,7 +34,17 @@ class SearchPaginator(Paginator):
 
     @cached_property
     def count(self):
-        return min(self.object_list.count(), self.max_results)
+        if isinstance(self.object_list, list):
+            return len(self.object_list)  # no index yet; see SearchView.get()
+        search = self.object_list
+        body = search.to_dict()
+        if any(key in body for key in ("post_filter", "min_score", "collapse")):
+            # The count API ignores these; ask a size-0 search instead
+            response = search.extra(size=0, track_total_hits=True).execute()
+            total = response.hits.total.value
+        else:
+            total = search.count()
+        return min(total, self.max_results)
 
 
 class SearchView(ListView):
@@ -79,10 +69,12 @@ class SearchView(ListView):
     #: Fields the query text is matched against; defaults to every text
     #: and keyword field in the indexer's mapping
     search_fields: list[str] | None = None
-    #: GET parameters that become exact ``term`` filters, e.g. ``?tag=x``
+    #: GET parameters that become filters, e.g. ``?tag=x``; see
+    #: ``filter_query()``
     filter_fields: list[str] = []
-    #: Default sort, passed to ``Search.sort()``; relevance when empty
-    ordering: list[str] = []
+    #: Default sort, passed to ``Search.sort()`` (a field name or a list of
+    #: them); relevance when empty. ``get_ordering()`` overrides it.
+    ordering: list[str] | str = []
     paginate_by = 20
     paginator_class = SearchPaginator
     #: Highest result reachable by paging; match the index's
@@ -122,19 +114,19 @@ class SearchView(ListView):
     def filter_query(self, name, value):
         """The filter for one ``filter_fields`` value.
 
-        A ``text`` field gets a ``match`` on all of the value's words, since
-        a ``term`` never matches analyzed text. Numbers, booleans and dates
-        are checked first: a value Elasticsearch couldn't parse would fail
-        the whole search, so it matches nothing instead.
+        A ``match`` query, so a ``text`` field matches all of the value's
+        words and other fields match the exact value. It is ``lenient``: a
+        value the field can't hold (``?year=abc``, a malformed date) matches
+        nothing instead of failing the whole search.
         """
-        field_type = self.get_indexer().fields.get(name, {}).get("type")
+        spec = self.get_indexer().fields.get(name, {})
+        field_type = spec.get("type")
+        query = {"query": value, "lenient": True}
         if field_type == "text":
-            return Q("match", **{name: {"query": value, "operator": "and"}})
-        try:
-            value = _coerce(field_type, value)
-        except ValueError:
-            return Q("match_none")
-        return Q("term", **{name: value})
+            query["operator"] = "and"
+        elif field_type == "boolean":
+            query["query"] = _BOOLEANS.get(value.lower(), value)
+        return Q("match", **{name: query})
 
     def get_search(self):
         """The base ``Search``; override to add aggregations or highlighting."""
@@ -145,13 +137,45 @@ class SearchView(ListView):
         query = self.get_query()
         if query:
             search = search.query(
-                "multi_match", query=query, fields=self.get_search_fields()
+                "multi_match",
+                query=query,
+                fields=self.get_search_fields(),
+                lenient=True,
             )
         for name, value in self.get_filters().items():
             search = search.filter(self.filter_query(name, value))
-        if self.ordering:
-            search = search.sort(*self.ordering)
+        ordering = self.get_ordering()
+        if ordering:
+            if isinstance(ordering, str):
+                ordering = (ordering,)
+            search = search.sort(*ordering)
         return search
+
+    def get(self, request, *args, **kwargs):
+        try:
+            return super().get(request, *args, **kwargs)
+        except BadRequestError as error:
+            # Too many words in ?q= (or a text filter) for the cluster's
+            # clause limit: the request's fault, not a server error
+            if "maxClauseCount" not in str(error.info):
+                raise
+            return HttpResponseBadRequest("The search query is too long.")
+        except NotFoundError as error:
+            if error.error != "index_not_found_exception":
+                raise
+            # Nothing indexed yet (or the index is being rebuilt): no hits
+            self.object_list = []
+            return self.render_to_response(self.get_context_data())
+
+    def paginate_queryset(self, queryset, page_size):
+        paginator, page, hits, is_paginated = super().paginate_queryset(
+            queryset, page_size
+        )
+        # Run the search here rather than while the template renders, so
+        # errors reach get()
+        if not isinstance(hits, list):
+            page.object_list = hits = hits.execute()
+        return paginator, page, hits, is_paginated
 
     def get_paginator(self, *args, **kwargs):
         paginator = super().get_paginator(*args, **kwargs)
@@ -159,6 +183,12 @@ class SearchView(ListView):
         return paginator
 
     def get_context_data(self, **kwargs):
+        unpaginated = self.get_paginate_by(self.object_list) is None
+        if unpaginated and not isinstance(self.object_list, list):
+            # Unpaginated: run the search now too (see paginate_queryset)
+            # (up to max_results hits, not Elasticsearch's default 10)
+            hits = self.object_list[: self.max_results]
+            kwargs.setdefault("object_list", hits.execute())
         context = super().get_context_data(**kwargs)
         context["query"] = self.get_query()
         context["query_param"] = self.query_param

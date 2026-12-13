@@ -76,8 +76,19 @@ not unsaved edits on the instance (``save(update_fields=...)``) or
 unresolved ``F()`` expressions. Rows the model's default manager hides,
 such as soft-deleted ones, are removed from the index.
 
-A save of a multi-table child (``class FeaturedArticle(Article)``) also
-updates the parent's indexer, since it writes the parent's row too.
+With multi-table inheritance (``class FeaturedArticle(Article)``), a save
+of either model updates both models' indexers: the child's save writes the
+parent's row, and the child inherits the parent's columns. Deleting a
+child removes its document from both indexes, except with
+``delete(keep_parents=True)``, which keeps the parent row and its document.
+
+The document id is the primary key; for a composite primary key it is the
+JSON list of its values (``[1, "x"]``). A ``DecimalField`` primary key with more decimal
+places than the field allows (which ``full_clean()`` rejects) may be stored
+rounded, and its document is then missed on delete; ``create_elastic_index``
+prunes it. Overriding ``clean_id`` changes the
+document id only; a model field named ``id`` is still indexed from the
+model.
 
 If Elasticsearch is unreachable, the error is logged to the ``delastic``
 logger rather than raised, since the database change has already
@@ -117,9 +128,38 @@ reindexed after commit too:
         objects = IndexedManager()
 
 For a custom queryset, subclass ``delastic.managers.IndexedQuerySet``.
-``bulk_create()`` can only reindex rows whose primary keys the database
-returns (PostgreSQL, SQLite, MariaDB 10.5+); run ``create_elastic_index``
-for the rest.
+``update()`` runs Django's own ``update()`` unchanged (one statement, the
+same rows and count) and reindexes the rows that match the queryset just
+before or just after it, read in the same transaction on the database the
+queryset uses. A row that another request inserts and that this update then
+changes so it no longer matches is missed; ``create_elastic_index`` repairs
+it. On a model with no indexer it is a plain ``update()``.
+A reverse foreign key's ``add()`` and ``set()`` (``category.article_set.add(a)``)
+update rows through the model's *base* manager, so make that an
+``IndexedManager`` too::
+
+    class Article(models.Model):
+        ...
+        objects = IndexedManager()
+
+        class Meta:
+            base_manager_name = "objects"
+
+Use an unfiltered manager as the base manager (Django needs it to see every
+row). The ``delastic.W001`` check warns when a model with a foreign key has
+an ``IndexedManager`` default manager but a plain base manager. An ``update()`` that
+changes the primary key removes the old documents and indexes the new pk
+(when it's a plain value; for an expression, run ``create_elastic_index``).
+An indexer that overrides ``clean_id`` can't tell the old documents' ids, so
+they are left in place with a logged warning; rebuild the index
+(``create_elastic_mapping --delete``, then ``create_elastic_index``) to remove
+them.
+Managers don't hide rows from the sync: a soft-deleted row is removed from
+the index even when the base manager filters it out. ``bulk_create()`` can only reindex
+rows whose primary keys come back: not with ``ignore_conflicts=True``, nor
+on databases that don't return them (MySQL). It logs a warning then; run
+``create_elastic_index`` to index those rows. Documents rejected by
+Elasticsearch are logged to the ``delastic`` logger.
 
 To index many instances at once, use the bulk API:
 
@@ -135,18 +175,18 @@ Field mapping
 
 Model fields are mapped by type; subclasses match their parent.
 
-=====================================================  ===========
+=====================================================  =================
 Django field                                           Mapped to
-=====================================================  ===========
+=====================================================  =================
 ``CharField``, ``TextField`` (and URL, email, slug)    ``text``
 ``DateField``, ``DateTimeField``                       ``date``
 ``BooleanField``                                       ``boolean``
-``IntegerField``, ``AutoField``                        ``integer``
-``BigIntegerField``, ``BigAutoField``                  ``long``
-``FloatField``                                         ``float``
+``IntegerField``, ``AutoField`` (and big, small)       ``long``
+``PositiveBigIntegerField``                            ``unsigned_long``
+``FloatField``                                         ``double``
 ``DecimalField``                                       ``double``
 ``UUIDField``, ``GenericIPAddressField``               ``keyword``
-=====================================================  ===========
+=====================================================  =================
 
 Relations and other field types are skipped. Declare them on the indexer
 with an ``elasticsearch.dsl`` field and a ``clean_<field>`` method.
@@ -158,8 +198,9 @@ Signals
 ``delastic.signals`` sends:
 
 * ``pre_index`` / ``post_index`` and ``pre_delete`` / ``post_delete`` around
-  a document being written or removed (``sender`` is the indexer,
-  ``instance`` the model instance).
+  a document being written or removed: ``sender`` is the indexer class (so
+  ``@receiver(post_index, sender=ArticleIndex)`` works), ``instance`` the
+  model instance and ``indexer`` the indexer instance.
 * ``mapping_pre_index`` / ``mapping_post_index`` around
   :meth:`~delastic.indexer.IndexMeta.init` (with ``mapping``), and
   ``mapping_pre_delete`` / ``mapping_post_delete`` around

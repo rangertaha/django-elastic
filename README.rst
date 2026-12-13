@@ -72,7 +72,10 @@ Optionally configure the Elasticsearch connection (the defaults are shown):
     }
 
 A host can be a name (``es1``), ``name:port``, a URL, or a dict the
-``elasticsearch`` client accepts.
+``elasticsearch`` client accepts. Names and URLs without a port get
+``port``; an ``https`` URL keeps the standard 443 unless ``port`` is set.
+For Elastic Cloud, put ``cloud_id`` (and ``api_key``) in ``options``;
+``hosts`` is then ignored.
 
 Each model gets its own index, named ``<index>-<app_label>-<model_name>``
 (``django-news-article``), unless its indexer sets ``Meta.index``.
@@ -120,12 +123,14 @@ For more control:
 .. code-block:: python
 
     from elasticsearch import Elasticsearch
-    from elasticsearch.dsl import Text
+    from elasticsearch.dsl import Keyword, Text
 
     from delastic.indexer import ModelIndex
 
     class ArticleIndex(ModelIndex):
-        title = Text(multi=True, analyzer='keyword')
+        # Searchable by word, plus an exact copy for sorting and filtering
+        # (``title.raw``)
+        title = Text(analyzer='english', fields={'raw': Keyword()})
         desc = Text()
 
         class Meta:
@@ -165,8 +170,11 @@ Search view
 -----------
 
 ``SearchView`` is a ``ListView`` over Elasticsearch hits. ``?q=`` runs a
-``multi_match`` over the text fields, ``filter_fields`` become ``term``
-filters, and pages are fetched from Elasticsearch:
+``multi_match`` over the text and keyword fields (or ``search_fields``),
+each of ``filter_fields`` present in the query string narrows the results
+(all of the value's words on text fields, the exact value otherwise), and
+pages are
+fetched from Elasticsearch:
 
 .. code-block:: python
 
@@ -217,8 +225,8 @@ and ``post_delete`` so you can hook into the indexing lifecycle:
     from django.dispatch import receiver
     from delastic.signals import pre_index
 
-    @receiver(pre_index)
-    def pre_index_handler(sender, instance, **kwargs):
+    @receiver(pre_index, sender=ArticleIndex)
+    def pre_index_handler(sender, instance, indexer, **kwargs):
         ...
 
 ``mapping_pre_index`` / ``mapping_post_index`` and ``mapping_pre_delete`` /

@@ -10,12 +10,12 @@ from elasticsearch.dsl import (
     Boolean,
     Date,
     Double,
-    Integer,
     Keyword,
     Long,
     Mapping,
     Search,
     Text,
+    UnsignedLong,
 )
 
 from delastic import indexer as indexer_module
@@ -88,7 +88,7 @@ class TestMapping:
             fields = AllFieldsIndex.fields
             assert fields["id"]["type"] == "long"  # BigAutoField
             assert fields["url"]["type"] == "text"  # URLField is a CharField
-            assert fields["views"]["type"] == "integer"
+            assert fields["views"]["type"] == "long"
             assert fields["active"]["type"] == "boolean"
         finally:
             ModelIndex.registry[Article] = ArticleIndex
@@ -129,8 +129,11 @@ class TestMapping:
         ("field", "dsl"),
         [
             (models.BooleanField(name="f"), Boolean),
-            (models.IntegerField(name="f"), Integer),
-            (models.PositiveIntegerField(name="f"), Integer),
+            (models.IntegerField(name="f"), Long),
+            (models.PositiveIntegerField(name="f"), Long),
+            (models.SmallIntegerField(name="f"), Long),
+            (models.PositiveBigIntegerField(name="f"), UnsignedLong),
+            (models.FloatField(name="f"), Double),
             (models.BigIntegerField(name="f"), Long),
             (models.BigAutoField(name="f"), Long),
             (models.DecimalField(name="f"), Double),

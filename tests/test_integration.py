@@ -38,7 +38,8 @@ pytestmark = [
     pytest.mark.django_db(transaction=True),
 ]
 
-PREFIX = "delastic-it-"
+# Per process, so parallel runs against one cluster don't collide
+PREFIX = f"delastic-it-{os.getpid()}-"
 
 
 def _drop_test_indexes(client):
@@ -225,3 +226,184 @@ def test_bad_filter_values_on_typed_fields(es):
         response = S.as_view()(RequestFactory().get("/", params))
         response.render()
         assert response.context_data["paginator"].count == expected, params
+
+
+def test_date_filters_in_any_format(es):
+    """Elasticsearch parses filter values itself: whatever a field's date
+    format, a value it accepts matches and any other matches nothing."""
+    from elasticsearch.dsl import Date
+
+    from tests.testapp.models import Measured
+
+    formats = {
+        "long_month": ("dd MMMM yyyy", "01 January 2024"),
+        "micros": ("yyyy-MM-dd HH:mm:ss.SSSSSS", "2024-01-01 10:00:00.123456"),
+        "either": ("yyyy-MM-dd||dd MMMM yyyy", "2024-01-01"),
+        "optional": ("yyyy-MM-dd[ HH:mm]", "2024-01-01"),
+        "quoted": ("dd''MM''yyyy", "01'01'2024"),
+        "slashed": ("dd/MM/yyyy", "01/01/2024"),
+    }
+    attrs = {name: Date(format=fmt) for name, (fmt, _) in formats.items()}
+    attrs.update(
+        {
+            f"clean_{name}": (lambda self, value=value: value)
+            for name, (_, value) in formats.items()
+        }
+    )
+    attrs["Meta"] = type(
+        "Meta", (), {"model": Measured, "client": es, "index": f"{PREFIX}dates"}
+    )
+    MeasuredIndex = type("MeasuredIndex", (ModelIndex,), attrs)
+
+    class S(SearchView):
+        indexer = MeasuredIndex
+        filter_fields = [*formats, "day", "ratio"]
+
+    def count(params):
+        response = S.as_view()(RequestFactory().get("/", params))
+        response.render()
+        return response.context_data["paginator"].count
+
+    try:
+        MeasuredIndex.init()
+        MeasuredIndex(Measured.objects.create(day=datetime.date(2024, 1, 1))).save()
+        es.indices.refresh(index=f"{PREFIX}dates")
+        for name, (_, value) in formats.items():
+            assert count({name: value}) == 1, name
+        assert count({"optional": "2024-01-01 00:00"}) == 1
+        assert count({"day": "2024-01-01"}) == 1
+        for params in [
+            {"long_month": "01 Foo 2024"},
+            {"micros": "2024-01-01 10:00:00.1"},
+            {"slashed": "1/1/2024"},
+            {"slashed": "01/01/\u0662\u0660\u0662\u0664"},
+            {"day": "2024-02-30"},
+            {"day": "2024-01-01T25:00"},
+            {"day": "yesterday"},
+            {"ratio": "nan"},
+            {"ratio": "1e400"},
+        ]:
+            assert count(params) == 0, params
+    finally:
+        es.indices.delete(index=f"{PREFIX}dates", ignore_unavailable=True)
+        ModelIndex.registry.pop(Measured, None)
+
+
+def test_too_long_a_query_is_a_bad_request(es):
+    class S(SearchView):
+        indexer = ArticleIndex
+        filter_fields = ["desc"]
+
+    for params in [{"q": "a " * 10000}, {"desc": "a " * 10000}]:
+        response = S.as_view()(RequestFactory().get("/", params))
+        assert response.status_code == 400, list(params)
+
+
+def test_composite_primary_keys(es):
+    from tests.testapp.models import Pair
+
+    class PairIndex(ModelIndex):
+        class Meta:
+            model = Pair
+            client = es
+            index = f"{PREFIX}pairs"
+
+    index = f"{PREFIX}pairs"
+
+    def names():
+        es.indices.refresh(index=index)
+        hits = es.search(index=index, size=100)["hits"]["hits"]
+        return {h["_id"]: h["_source"]["name"] for h in hits}
+
+    try:
+        PairIndex.init()
+        row = Pair.objects.create(a=1, b="x,y", name="one")
+        Pair.objects.create(a=1, b="x", name="two")
+        assert names() == {'[1, "x,y"]': "one", '[1, "x"]': "two"}
+        Pair.objects.filter(a=1).update(name="upd")
+        Pair.objects.bulk_create([Pair(a=2, b="y", name="three")])
+        assert names() == {'[1, "x,y"]': "upd", '[1, "x"]': "upd", '[2, "y"]': "three"}
+        row.delete()
+        es.index(index=index, id='[9, "gone"]', document={"name": "orphan"})
+        call_command("create_elastic_index", "testapp.pair", stdout=StringIO())
+        assert names() == {'[1, "x"]': "upd", '[2, "y"]': "three"}
+    finally:
+        es.indices.delete(index=index, ignore_unavailable=True)
+        ModelIndex.registry.pop(Pair, None)
+
+
+def test_no_query_string_causes_a_server_error(es):
+    """Fuzz SearchView's GET parameters over every auto-mapped field type."""
+    from django.http import Http404
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+
+    class TypedIndex(ModelIndex):
+        class Meta:
+            model = Typed
+            client = es
+            index = f"{PREFIX}typed-fuzz"
+
+    fields = [
+        "flag",
+        "small",
+        "big",
+        "ratio",
+        "price",
+        "day",
+        "uid",
+        "ip",
+        "email",
+        "id",
+    ]
+
+    class S(SearchView):
+        indexer = TypedIndex
+        filter_fields = fields
+        paginate_by = 2
+
+    tricky = st.sampled_from(
+        [
+            "",
+            "0",
+            "-1",
+            "nan",
+            "inf",
+            "true",
+            "2026-01-01",
+            "2026-01-01 10:00",
+            "20260101",
+            "9" * 30,
+            "*",
+            "\\",
+            '"',
+            "(",
+            "::1",
+            "a" * 5000,
+            "\x00",
+            "last",
+        ]
+    )
+    params = st.dictionaries(
+        st.sampled_from([*fields, "q", "page"]),
+        st.one_of(st.text(max_size=40), tricky),
+        max_size=5,
+    )
+
+    @settings(max_examples=300, deadline=None, suppress_health_check=list(HealthCheck))
+    @given(params)
+    def check(query):
+        try:
+            response = S.as_view()(RequestFactory().get("/", query))
+            response.render()
+        except Http404:
+            return
+        assert response.status_code == 200
+
+    try:
+        TypedIndex.init()
+        Typed.objects.create(day=datetime.date(2026, 1, 1), ratio=0.5)
+        es.indices.refresh(index=f"{PREFIX}typed-fuzz")
+        check()
+    finally:
+        ModelIndex.registry.pop(Typed, None)

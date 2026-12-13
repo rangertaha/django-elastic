@@ -68,7 +68,9 @@ def test_filters_and_pagination(es_client):
     response.render()
 
     body = _search_body(es_client)
-    assert body["query"]["bool"]["filter"] == [{"term": {"category": "tech"}}]
+    assert body["query"]["bool"]["filter"] == [
+        {"match": {"category": {"query": "tech", "lenient": True}}}
+    ]
     assert (body["from"], body["size"]) == (2, 2)
     assert response.context_data["filters"] == {"category": "tech"}
     assert response.context_data["paginator"].num_pages == 3

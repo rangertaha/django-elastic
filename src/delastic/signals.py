@@ -2,8 +2,9 @@
 
 from django.dispatch import Signal
 
-# Sent by an indexer instance around ``save()``/``delete()``.
-# Arguments: sender (the indexer), instance (the model instance)
+# Sent around each document write or removal (``save()``/``delete()`` and
+# the bulk paths). Arguments: sender (the indexer class), instance (the
+# model instance), indexer (the indexer instance)
 pre_index = Signal()
 post_index = Signal()
 

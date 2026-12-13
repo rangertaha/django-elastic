@@ -19,7 +19,7 @@ MANAGERS = ADMINS
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.sqlite3",
-        "NAME": "dev.db",
+        "NAME": os.path.join(os.path.dirname(os.path.abspath(__file__)), "dev.db"),
         "USER": "",
         "PASSWORD": "",
         "HOST": "",
