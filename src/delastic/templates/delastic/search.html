@@ -1,0 +1,28 @@
+{% load delastic %}
+<form method="get">
+  <input type="search" name="{{ query_param }}" value="{{ query }}" aria-label="Search">
+  <button type="submit">Search</button>
+</form>
+
+{% if paginator %}<p>{{ paginator.count }} result{{ paginator.count|pluralize }}</p>{% endif %}
+
+<ul>
+  {% for hit in hits %}
+    {# Override this template to lay out your own fields #}
+    <li>
+      <dl>
+        {% for field, value in hit|hit_fields %}<dt>{{ field }}</dt><dd>{{ value }}</dd>{% endfor %}
+      </dl>
+    </li>
+  {% empty %}
+    <li>No results.</li>
+  {% endfor %}
+</ul>
+
+{% if is_paginated %}
+  <nav>
+    {% if page_obj.has_previous %}<a href="{% querystring page=page_obj.previous_page_number %}">Previous</a>{% endif %}
+    Page {{ page_obj.number }} of {{ paginator.num_pages }}
+    {% if page_obj.has_next %}<a href="{% querystring page=page_obj.next_page_number %}">Next</a>{% endif %}
+  </nav>
+{% endif %}

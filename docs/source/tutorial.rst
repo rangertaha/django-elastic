@@ -1,8 +1,6 @@
 Tutorial
 ========
 
-
-
 Installation
 ------------
 
@@ -21,15 +19,16 @@ Settings
         'delastic',
     )
 
-Optional elasticsearch settings, Defaults to the following
-
+Optional Elasticsearch settings; the defaults are:
 
 .. code-block:: python
 
     DJANGO_ELASTIC = {
         'hosts': ['localhost'],
         'port': 9200,
-        'index': 'django',
+        'scheme': 'http',
+        'index': 'django',  # prefix for the per-model index names
+        'options': {},      # extra Elasticsearch() arguments, e.g. api_key
     }
 
 
@@ -50,15 +49,17 @@ An example model
 
         active = models.BooleanField(default=True)
 
-        def __unicode__(self):
-            return self.title
+        def __str__(self):
+            return self.title or ''
 
 
 Indexer
 -------
 
-
-The simplest example of an indexer for the model.
+The simplest indexer for the model. Every save and delete of an ``Article``
+now updates the ``django-news-article`` index (for a ``news`` app). Put it in
+the app's ``indexers.py``, which is imported at startup. See :doc:`indexers`
+for the options.
 
 .. code-block:: python
 
@@ -71,25 +72,34 @@ The simplest example of an indexer for the model.
 View
 ----
 
+Search the index from a view; see :doc:`views`.
 
-TODO...
+.. code-block:: python
+
+    from delastic.views import SearchView
+
+    class ArticleSearch(SearchView):
+        indexer = ArticleIndex
+        template_name = 'news/search.html'
+
 
 
 
 Management Commands
 -------------------
 
-Create mapping in elasticsearch
+Create the mapping in elasticsearch (``--delete`` drops each index first)
 
 .. code-block:: bash
 
     ./manage.py create_elastic_mapping
+    ./manage.py create_elastic_mapping --delete
 
 
-Index models in elasticsearch
-
+Index models in elasticsearch, all of them or only the ones named
 
 .. code-block:: bash
 
     ./manage.py create_elastic_index
+    ./manage.py create_elastic_index news.article --batch-size 1000
 

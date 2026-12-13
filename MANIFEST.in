@@ -1,15 +1,9 @@
-recursive-include docs/source *
-recursive-include src/delastic/templates *
-recursive-include tests *.py
-
-include LICENSE
-include README.rst
+# README, LICENSE and pyproject.toml are included automatically; these
+# extras let the sdist run the tests and build the docs.
 include CHANGELOG.md
-include *.txt
-include pyproject.toml
+graft tests
+graft docs/source
 include docs/Makefile docs/make.bat
 
-prune example
 prune docs/build
-global-exclude *.py[cod]
-global-exclude __pycache__
+global-exclude *.py[cod] __pycache__

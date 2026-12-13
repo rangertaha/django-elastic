@@ -16,7 +16,7 @@ class ArticleIndex(ModelIndex):
         # client = Elasticsearch()
         # index = 'news'
         # doc_type = 'article'
-        fields = ["title", "desc", "created"]
+        fields = ["title", "desc", "created", "url"]
         exclude = ["image"]
 
     def clean_title(self):

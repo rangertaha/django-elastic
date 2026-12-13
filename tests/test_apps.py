@@ -9,11 +9,24 @@ def test_app_config_is_loaded():
     assert apps.is_installed("delastic")
 
 
-def test_package_reexports_signal_receivers():
+def test_receivers_connected_on_ready():
+    from django.db.models.signals import post_delete, post_save
+
+    from delastic.tasks import es_delete_instance, es_index_instance
+
+    for signal, receiver, uid in (
+        (post_save, es_index_instance, "delastic.es_index_instance"),
+        (post_delete, es_delete_instance, "delastic.es_delete_instance"),
+    ):
+        # disconnect() reports whether the receiver was connected
+        assert signal.disconnect(dispatch_uid=uid)
+        signal.connect(receiver, dispatch_uid=uid)
+
+
+def test_version_exposed():
     import delastic
 
-    assert callable(delastic.es_index_instance)
-    assert callable(delastic.es_delete_instance)
+    assert isinstance(delastic.__version__, str)
 
 
 def test_signals_importable():

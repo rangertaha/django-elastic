@@ -68,3 +68,12 @@ target/
 
 # IDEs
 .idea/
+
+# Sphinx build output
+docs/build/
+
+# Plan files
+plans/
+.claude/plans/
+PLAN.md
+*.plan.md

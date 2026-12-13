@@ -5,11 +5,31 @@ from unittest import mock
 
 import pytest
 from django.db import models
-from elasticsearch.dsl import Date, Mapping, Search, Text
+from elasticsearch import NotFoundError
+from elasticsearch.dsl import (
+    Boolean,
+    Date,
+    Double,
+    Integer,
+    Keyword,
+    Long,
+    Mapping,
+    Search,
+    Text,
+)
 
 from delastic import indexer as indexer_module
-from delastic.indexer import ModelIndex, default_client
-from delastic.signals import post_delete, post_index, pre_delete, pre_index
+from delastic.indexer import BaseModelIndex, ModelIndex, default_client, default_index
+from delastic.signals import (
+    mapping_post_delete,
+    mapping_post_index,
+    mapping_pre_delete,
+    mapping_pre_index,
+    post_delete,
+    post_index,
+    pre_delete,
+    pre_index,
+)
 from tests.testapp.indexers import ArticleIndex
 from tests.testapp.models import Article, Plain
 
@@ -20,7 +40,7 @@ class TestRegistry:
 
     def test_doc_type_defaults_to_snake_case_class_name(self):
         assert ArticleIndex._meta.doc_type == "article_index"
-        assert isinstance(ModelIndex.registry["article_index"], Mapping)
+        assert isinstance(ArticleIndex.mapping, Mapping)
 
     def test_indexer_for_model(self):
         assert ModelIndex.indexer_for_model(Article) is ArticleIndex
@@ -45,15 +65,54 @@ class TestRegistry:
 
 class TestMapping:
     def test_mapping_built_from_model_fields(self):
-        # CharField/TextField -> text, DateTimeField -> date; other field
-        # types are not auto-mapped.
         fields = ArticleIndex.fields
         assert fields["title"]["type"] == "text"
         assert fields["desc"]["type"] == "text"
         assert fields["created"]["type"] == "date"
-        assert "url" not in fields  # URLField is not auto-translated
-        assert "views" not in fields
-        assert "active" not in fields
+
+    def test_meta_fields_and_exclude_limit_the_mapping(self):
+        # Meta.fields = title/desc/created, Meta.exclude = url
+        fields = ArticleIndex.fields
+        assert set(fields) == {"title", "desc", "created"}
+
+    def test_all_model_fields_mapped_without_meta_fields(self):
+        del ModelIndex.registry[Article]
+
+        class AllFieldsIndex(ModelIndex):
+            class Meta:
+                model = Article
+                client = mock.MagicMock()
+                doc_type = "all_fields_index"
+
+        try:
+            fields = AllFieldsIndex.fields
+            assert fields["id"]["type"] == "long"  # BigAutoField
+            assert fields["url"]["type"] == "text"  # URLField is a CharField
+            assert fields["views"]["type"] == "integer"
+            assert fields["active"]["type"] == "boolean"
+        finally:
+            ModelIndex.registry[Article] = ArticleIndex
+
+    def test_indexer_only_field_is_added(self):
+        del ModelIndex.registry[Article]
+
+        class ExtraIndex(ModelIndex):
+            summary = Text()
+
+            class Meta:
+                model = Article
+                client = mock.MagicMock()
+                fields = ["title"]
+                doc_type = "extra_index"
+
+            def clean_summary(self):
+                return self.instance.title[:3]
+
+        try:
+            assert set(ExtraIndex.fields) == {"title", "summary"}
+            assert ExtraIndex(Article(title="abcdef")).record["summary"] == "abc"
+        finally:
+            ModelIndex.registry[Article] = ArticleIndex
 
     def test_indexer_field_overrides_model_mapping(self):
         # ArticleIndex declares title = Text(analyzer="keyword").
@@ -66,20 +125,62 @@ class TestMapping:
         name, dsl = ArticleIndex._translate_field(Article._meta.get_field("created"))
         assert (name, dsl) == ("created", Date)
 
-        # Untranslatable fields return (None, None).
-        assert ArticleIndex._translate_field(Article._meta.get_field("active")) == (
-            None,
-            None,
-        )
-        assert ArticleIndex._translate_field(models.SlugField(name="s")) == (
-            None,
-            None,
-        )
+    @pytest.mark.parametrize(
+        ("field", "dsl"),
+        [
+            (models.BooleanField(name="f"), Boolean),
+            (models.IntegerField(name="f"), Integer),
+            (models.PositiveIntegerField(name="f"), Integer),
+            (models.BigIntegerField(name="f"), Long),
+            (models.BigAutoField(name="f"), Long),
+            (models.DecimalField(name="f"), Double),
+            (models.UUIDField(name="f"), Keyword),
+            (models.SlugField(name="f"), Text),
+            (models.EmailField(name="f"), Text),
+            (models.DateField(name="f"), Date),
+        ],
+    )
+    def test_translate_field_types(self, field, dsl):
+        field.concrete = True
+        assert ArticleIndex._translate_field(field) == ("f", dsl)
 
-    def test_init_saves_mapping_through_client(self, es_client):
-        with mock.patch.object(Mapping, "save") as save:
-            ArticleIndex.init()
+    def test_untranslatable_fields(self):
+        assert ArticleIndex._translate_field(models.BinaryField(name="b")) == (
+            None,
+            None,
+        )
+        fk = models.ForeignKey(Article, on_delete=models.CASCADE, name="fk")
+        fk.concrete = True
+        assert ArticleIndex._translate_field(fk) == (None, None)
+
+    def test_init_saves_mapping_and_sends_signals(self, es_client):
+        pre, post = mock.Mock(), mock.Mock()
+        mapping_pre_index.connect(pre)
+        mapping_post_index.connect(post)
+        try:
+            with mock.patch.object(Mapping, "save") as save:
+                ArticleIndex.init()
+        finally:
+            mapping_pre_index.disconnect(pre)
+            mapping_post_index.disconnect(post)
         save.assert_called_once_with("test-articles", using=es_client)
+        assert pre.call_args.kwargs["sender"] is ArticleIndex
+        assert post.call_args.kwargs["mapping"] is ArticleIndex.mapping
+
+    def test_drop_deletes_index_and_sends_signals(self, es_client):
+        pre, post = mock.Mock(), mock.Mock()
+        mapping_pre_delete.connect(pre)
+        mapping_post_delete.connect(post)
+        try:
+            ArticleIndex.drop()
+        finally:
+            mapping_pre_delete.disconnect(pre)
+            mapping_post_delete.disconnect(post)
+        es_client.indices.delete.assert_called_once_with(
+            index="test-articles", ignore_unavailable=True
+        )
+        assert pre.call_args.kwargs["index"] == "test-articles"
+        post.assert_called_once()
 
 
 class TestDocumentCleaning:
@@ -151,9 +252,11 @@ class TestSaveDelete:
         assert kwargs["index"] == "test-articles"
         assert kwargs["id"] == article.pk
 
-    def test_delete_swallows_client_errors(self, es_client):
+    def test_delete_ignores_missing_document(self, es_client):
         article = Article.objects.create(title="x")
-        es_client.delete.side_effect = Exception("boom")
+        es_client.delete.side_effect = NotFoundError(
+            "not found", mock.Mock(status=404), {}
+        )
         seen = []
 
         def on_pre(sender, **kwargs):
@@ -172,12 +275,30 @@ class TestSaveDelete:
             post_delete.disconnect(on_post)
         assert seen == ["pre", "post"]
 
-    def test_clean_id_sets_content_type(self, es_client):
+    def test_delete_raises_other_client_errors(self, es_client):
         article = Article.objects.create(title="x")
-        indexer = ArticleIndex(article)
-        assert indexer.clean_id() == article.pk
-        assert indexer.django_id == str(article.pk)
-        assert indexer.content_type.model_class() is Article
+        es_client.delete.side_effect = ConnectionError("cluster down")
+        with pytest.raises(ConnectionError):
+            ArticleIndex(article).delete()
+
+    def test_clean_id_is_pk(self, es_client):
+        article = Article.objects.create(title="x")
+        assert ArticleIndex(article).clean_id() == article.pk
+
+    def test_indexable_defaults_to_true(self):
+        assert BaseModelIndex.indexable(mock.Mock()) is True
+
+    def test_update_indexes_or_deletes(self, es_client):
+        article = Article.objects.create(title="x", active=True)
+        es_client.reset_mock()
+        ArticleIndex(article).update()
+        es_client.index.assert_called_once()
+
+        article.active = False
+        es_client.reset_mock()
+        ArticleIndex(article).update()
+        es_client.delete.assert_called_once()
+        es_client.index.assert_not_called()
 
 
 class TestSearch:
@@ -195,6 +316,24 @@ class TestSearch:
 
 
 def test_default_client_uses_configured_hosts():
-    with mock.patch.object(indexer_module, "Elasticsearch") as es_cls:
-        default_client()
-    es_cls.assert_called_once_with(hosts=["http://localhost:9200"])
+    default_client.cache_clear()
+    try:
+        with mock.patch.object(indexer_module, "Elasticsearch") as es_cls:
+            assert default_client() is default_client()
+        es_cls.assert_called_once_with(hosts=["http://localhost:9200"])
+    finally:
+        default_client.cache_clear()
+
+
+def test_default_index_is_per_model():
+    assert default_index(Article) == "test-index-testapp-article"
+
+    class NoIndexSet(ModelIndex):
+        class Meta:
+            model = Plain
+            client = mock.MagicMock()
+
+    try:
+        assert NoIndexSet._meta.index == "test-index-testapp-plain"
+    finally:
+        del ModelIndex.registry[Plain]

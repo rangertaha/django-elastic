@@ -2,14 +2,16 @@
 
 from django.dispatch import Signal
 
-# Signal arguments (formerly declared via ``providing_args``, removed in
-# Django 4.0): instance, indexer
+# Sent by an indexer instance around ``save()``/``delete()``.
+# Arguments: sender (the indexer), instance (the model instance)
 pre_index = Signal()
 post_index = Signal()
 
 pre_delete = Signal()
 post_delete = Signal()
 
+# Sent by an indexer class around ``init()`` and ``drop()``.
+# Arguments: sender (the indexer class), mapping (init) or index (drop)
 mapping_pre_index = Signal()
 mapping_post_index = Signal()
 

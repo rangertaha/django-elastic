@@ -26,6 +26,13 @@ INSTALLED_APPS = [
     "tests.testapp",
 ]
 
+TEMPLATES = [
+    {
+        "BACKEND": "django.template.backends.django.DjangoTemplates",
+        "APP_DIRS": True,
+    }
+]
+
 DJANGO_ELASTIC = {
     "hosts": ["localhost"],
     "port": 9200,

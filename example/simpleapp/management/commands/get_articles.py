@@ -5,9 +5,16 @@ import os
 import feedparser
 from dateutil import parser as tparser
 from django.core.management.base import BaseCommand
+from django.utils import timezone
 from simpleapp.models import Article
 
 FEEDS = os.path.join(os.path.abspath(os.path.dirname(__file__)), "urls.txt")
+
+
+def parse_date(value):
+    """Feed dates may or may not carry a zone; USE_TZ needs aware ones."""
+    parsed = tparser.parse(value)
+    return parsed if timezone.is_aware(parsed) else timezone.make_aware(parsed)
 
 
 class Command(BaseCommand):
@@ -37,10 +44,10 @@ class Command(BaseCommand):
 
                 pubdate = getattr(entry, "published", None)
                 if pubdate:
-                    item.created = tparser.parse(pubdate, ignoretz=True)
+                    item.created = parse_date(pubdate)
 
                 udate = getattr(entry, "updated", None)
                 if udate:
-                    item.updated = tparser.parse(udate, ignoretz=True)
+                    item.updated = parse_date(udate)
                 item.save()
                 print(item.title)

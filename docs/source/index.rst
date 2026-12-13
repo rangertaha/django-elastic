@@ -1,29 +1,16 @@
-.. django-elastic documentation master file, created by
-   sphinx-quickstart on Mon Jul 18 16:26:54 2016.
-   You can adapt this file completely to your liking, but it should at least
-   contain the root `toctree` directive.
-
 django-elastic
 ==============
 
-Contents:
+Django model mapping and a flexible indexer for Elasticsearch. Declare an
+indexer per model and django-elastic keeps the index in sync on every save
+and delete.
 
 .. toctree::
    :maxdepth: 2
 
-
    tutorial
    indexers
    views
-
-
-
-
-
-
-
-
-
 
 
 Indices and tables
@@ -32,4 +19,3 @@ Indices and tables
 * :ref:`genindex`
 * :ref:`modindex`
 * :ref:`search`
-

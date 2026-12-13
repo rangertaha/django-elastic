@@ -13,6 +13,10 @@ django-elastic
     :target: https://pypi.org/project/django-elastic/
     :alt: Supported Python versions
 
+.. image:: https://img.shields.io/badge/django-5.2%20%7C%206.0%20%7C%206.1-blue.svg
+    :target: https://pypi.org/project/django-elastic/
+    :alt: Supported Django versions
+
 .. image:: https://img.shields.io/badge/license-MIT-blue.svg
     :target: https://github.com/rangertaha/django-elastic/blob/master/LICENSE
     :alt: MIT License
@@ -23,12 +27,15 @@ automatically on every save and delete.
 
 * Simple way to index/delete/update Django models
 * Queries Elasticsearch only, without hitting the Django database
-* Builds the mapping from the model's fields by default; override any field
-  with ``elasticsearch.dsl`` field types
+* Builds the mapping from the model's fields by default; override any field,
+  or add new ones, with ``elasticsearch.dsl`` field types
 * Clean/override field values before indexing (``clean_<field>`` methods)
 * Decide per instance whether it should be indexed (``indexable()``)
+* A ``SearchView`` with Elasticsearch-side pagination and filters
+* An ``IndexedManager`` that also reindexes ``QuerySet.update()`` and
+  ``bulk_create()``
 
-Requires Python 3.12+, Django 5.2, and the ``elasticsearch`` 9.x client
+Requires Python 3.12+, Django 5.2, 6.0 or 6.1, and the ``elasticsearch`` 9.x client
 (the DSL is bundled as ``elasticsearch.dsl``).
 
 
@@ -61,7 +68,14 @@ Optionally configure the Elasticsearch connection (the defaults are shown):
         'port': 9200,
         'scheme': 'http',
         'index': 'django',
+        'options': {},  # extra Elasticsearch() arguments, e.g. api_key
     }
+
+A host can be a name (``es1``), ``name:port``, a URL, or a dict the
+``elasticsearch`` client accepts.
+
+Each model gets its own index, named ``<index>-<app_label>-<model_name>``
+(``django-news-article``), unless its indexer sets ``Meta.index``.
 
 Given a model:
 
@@ -79,7 +93,9 @@ Given a model:
         def __str__(self):
             return self.title or ''
 
-the simplest indexer is:
+the simplest indexer is the one below, in the app's ``indexers.py`` (loaded
+automatically at startup). It maps every supported model field (text,
+dates, numbers, booleans, UUIDs, IP addresses):
 
 .. code-block:: python
 
@@ -90,7 +106,10 @@ the simplest indexer is:
             model = Article
 
 From then on, saving or deleting an ``Article`` updates Elasticsearch
-automatically via ``post_save``/``post_delete`` signal receivers.
+automatically via ``post_save``/``post_delete`` signal receivers, once the
+database transaction commits. Bulk queryset operations send no signals; to
+reindex those too, give the model ``objects = IndexedManager()`` from
+``delastic.managers``.
 
 
 Indexer options
@@ -121,10 +140,19 @@ For more control:
         def clean_title(self):
             return self.instance.title
 
+        # Fields declared on the indexer that the model doesn't have are
+        # added to the mapping and filled by their clean_<field> method.
+        # summary = Text()
+        # def clean_summary(self):
+        #     return self.instance.desc[:200]
+
         # If this returns False, the instance is not indexed (and any
         # existing document for it is removed from the index).
         def indexable(self):
             return self.instance.active
+
+``Meta.fields`` limits the model fields that are mapped and indexed;
+``Meta.exclude`` removes fields from that set.
 
 Search through the indexer with an ``elasticsearch.dsl`` ``Search`` object:
 
@@ -133,24 +161,49 @@ Search through the indexer with an ``elasticsearch.dsl`` ``Search`` object:
     search = ArticleIndex.search().query('match', title='django')
 
 
+Search view
+-----------
+
+``SearchView`` is a ``ListView`` over Elasticsearch hits. ``?q=`` runs a
+``multi_match`` over the text fields, ``filter_fields`` become ``term``
+filters, and pages are fetched from Elasticsearch:
+
+.. code-block:: python
+
+    from delastic.views import SearchView
+
+    class ArticleSearch(SearchView):
+        indexer = ArticleIndex
+        search_fields = ['title^2', 'desc']
+        filter_fields = ['category']
+        paginate_by = 20
+        template_name = 'news/search.html'
+
+The template gets ``hits`` (``hit.title``, ``hit.meta.score``), ``page_obj``,
+``paginator``, ``query`` and ``filters``. A plain default template ships as
+``delastic/search.html``. Paging stops at Elasticsearch's 10,000-hit window;
+set ``max_results`` if you raised ``index.max_result_window``.
+
+
 Management commands
 -------------------
 
-Index all registered models in Elasticsearch:
-
-.. code-block:: bash
-
-    ./manage.py create_elastic_index
-
-Create the mapping in Elasticsearch:
+Create the mapping for every registered indexer. ``--delete`` drops each
+index first, removing all of its documents:
 
 .. code-block:: bash
 
     ./manage.py create_elastic_mapping
+    ./manage.py create_elastic_mapping --delete
 
-.. note::
-    ``create_elastic_mapping`` is currently a documented no-op stub; the
-    mapping is built lazily by the indexers. See the roadmap below.
+Index all registered models, or only the ones named, through the bulk API
+(``--batch-size`` rows per request, 500 by default). Documents whose row no
+longer exists are removed too, unless you pass ``--no-prune``:
+
+.. code-block:: bash
+
+    ./manage.py create_elastic_index
+    ./manage.py create_elastic_index news.article --batch-size 1000
 
 
 Signals
@@ -168,6 +221,10 @@ and ``post_delete`` so you can hook into the indexing lifecycle:
     def pre_index_handler(sender, instance, **kwargs):
         ...
 
+``mapping_pre_index`` / ``mapping_post_index`` and ``mapping_pre_delete`` /
+``mapping_post_delete`` are sent when an index's mapping is created or the
+index is dropped.
+
 
 Example project
 ---------------
@@ -177,8 +234,10 @@ articles). From a source checkout:
 
 .. code-block:: bash
 
+    pip install -e . --group example
     cd example
     python manage.py migrate
+    python manage.py create_elastic_mapping
     python manage.py get_articles
     python manage.py create_elastic_index
     python manage.py runserver
@@ -189,20 +248,11 @@ Development
 
 .. code-block:: bash
 
-    pip install -e . --group dev
+    pip install -e . --group dev   # needs pip 25.1+
     pytest            # Elasticsearch is mocked; no cluster needed
     ruff check . && ruff format --check .
     mypy
-
-
-Roadmap
--------
-
-* Search view (``delastic/views.py`` is an intentional placeholder):
-  Elasticsearch-based pagination, ``elasticsearch.dsl`` queries, and search
-  filters in the template context
-* Implement ``create_elastic_mapping`` (currently a no-op stub)
-* Support multiple models per index
+    sphinx-build -W -b html docs/source docs/build/html
 
 
 License
