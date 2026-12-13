@@ -288,6 +288,32 @@ class IndexMeta(type):
             or concrete in registered._meta.get_parent_list()
         ]
 
+    def pks_from(cls, model, pks, using=None):
+        """This indexer's pks for rows of ``model`` with ``pks``. They differ
+        across multi-table inheritance with more than one parent: a child
+        row's pk is its first parent's, and the parent link holds the rest."""
+        target = cls._meta.model._meta.concrete_model
+        source = model._meta.concrete_model
+        pks = list(pks)
+        if target is source or not pks:
+            return pks
+        using = using or router.db_for_write(source)
+        if target in source._meta.get_parent_list():
+            link = source._meta.get_ancestor_link(target)
+            return list(
+                all_rows(source, using)
+                .filter(pk__in=pks)
+                .values_list(link.attname, flat=True)
+            )
+        if source in target._meta.get_parent_list():
+            link = target._meta.get_ancestor_link(source)
+            return list(
+                all_rows(target, using)
+                .filter(**{f"{link.attname}__in": pks})
+                .values_list("pk", flat=True)
+            )
+        return pks
+
     def indexers_for_delete(cls, model):
         """Indexers whose documents a delete of a ``model`` row removes: its
         concrete model's and its proxies'. A multi-table parent row is
@@ -383,20 +409,36 @@ class IndexMeta(type):
         return indexed, deleted, errors
 
     def _delete_ids(cls, doc_ids, batch_size=500):
-        """Bulk-delete documents by id; a missing one counts as deleted."""
+        """Bulk-delete documents by id; a missing one counts as deleted.
+        Sends ``pre_delete``/``post_delete`` with ``instance=None``, since
+        the row is gone; ``indexer.doc_id`` (and ``doc_id``) name the
+        document."""
         removed = 0
         errors = []
+        pending: deque = deque()
+
+        def actions():
+            for doc_id in doc_ids:
+                indexer = cls()
+                indexer.doc_id = doc_id
+                pre_delete.send(
+                    sender=cls, instance=None, indexer=indexer, doc_id=doc_id
+                )
+                pending.append(indexer)
+                yield {"_op_type": "delete", "_index": cls._meta.index, "_id": doc_id}
+
         for ok, item in streaming_bulk(
-            cls._meta.es,
-            (
-                {"_op_type": "delete", "_index": cls._meta.index, "_id": doc_id}
-                for doc_id in doc_ids
-            ),
-            chunk_size=batch_size,
-            raise_on_error=False,
+            cls._meta.es, actions(), chunk_size=batch_size, raise_on_error=False
         ):
+            indexer = pending.popleft()
             if ok or item["delete"].get("status") == 404:
                 removed += 1
+                post_delete.send(
+                    sender=cls,
+                    instance=None,
+                    indexer=indexer,
+                    doc_id=indexer.doc_id,
+                )
             else:
                 errors.append(item)
         return removed, errors
@@ -465,18 +507,35 @@ class IndexMeta(type):
             for instance, forced in chain(
                 ((i, False) for i in instances), ((i, True) for i in remove)
             ):
-                indexer = cls(instance)
-                if not _usable_id(indexer.doc_id):
-                    errors.append(_empty_id_error(indexer))
+                try:
+                    indexer = cls(instance)
+                    if not _usable_id(indexer.doc_id):
+                        errors.append(_empty_id_error(indexer))
+                        continue
+                    index_it = not forced and indexer.indexable()
+                    if index_it:
+                        pre_index.send(sender=cls, instance=instance, indexer=indexer)
+                        document = indexer.document()
+                except Exception as error:
+                    # One bad row (a failing clean_<field>) is reported, not
+                    # the end of the whole run
+                    logger.exception("Could not index %r", instance)
+                    errors.append(
+                        {
+                            "index": {
+                                "_id": getattr(instance, "pk", None),
+                                "error": repr(error),
+                            }
+                        }
+                    )
                     continue
-                if not forced and indexer.indexable():
-                    pre_index.send(sender=cls, instance=instance, indexer=indexer)
+                if index_it:
                     pending.append((indexer, "index"))
                     yield {
                         "_op_type": "index",
                         "_index": index,
                         "_id": indexer.doc_id,
-                        "_source": indexer.document(),
+                        "_source": document,
                     }
                 else:
                     pre_delete.send(sender=cls, instance=instance, indexer=indexer)

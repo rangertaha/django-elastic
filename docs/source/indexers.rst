@@ -200,7 +200,9 @@ Signals
 * ``pre_index`` / ``post_index`` and ``pre_delete`` / ``post_delete`` around
   a document being written or removed: ``sender`` is the indexer class (so
   ``@receiver(post_index, sender=ArticleIndex)`` works), ``instance`` the
-  model instance and ``indexer`` the indexer instance.
+  model instance and ``indexer`` the indexer instance. Documents removed by
+  id, whose row is already gone (pruning, a primary-key change), are
+  signalled with ``instance=None``; ``indexer.doc_id`` names the document.
 * ``mapping_pre_index`` / ``mapping_post_index`` around
   :meth:`~delastic.indexer.IndexMeta.init` (with ``mapping``), and
   ``mapping_pre_delete`` / ``mapping_post_delete`` around

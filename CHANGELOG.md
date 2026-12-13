@@ -240,6 +240,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `prune()` kept duplicate documents stored under another spelling of a
   live row's id (`"1.50"` next to `"1.5"`).
 - An unsaved instance got the document id `"None"`; it is now reported.
+- With multi-table inheritance from two parents, the second parent's index
+  was synced under the child's pk, so the wrong row was reindexed. Each
+  indexer now gets its own model's pk.
+- `create_elastic_index` read rows from the router's read database, so a
+  lagging replica could overwrite fresh documents. It now reads the write
+  database; `--database` picks another.
+- Documents removed by id (pruning, a primary-key change) sent no
+  `pre_delete`/`post_delete`; they now do, with `instance=None`.
+- One row whose `clean_<field>` raised stopped a whole bulk run; it is now
+  reported as an error and the rest are indexed.
+- The publish workflow pins `pypa/gh-action-pypi-publish` to a release.
 
 - A model's own non-date `timestamp` field was filled with the indexing time
   when null, so those rows failed to index.

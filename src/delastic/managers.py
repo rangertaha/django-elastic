@@ -114,7 +114,7 @@ class IndexedQuerySet(models.QuerySet):
         def reindex():
             for indexer in indexers:
                 _, _, errors = indexer.sync_rows(
-                    pks,
+                    indexer.pks_from(self.model, pks, db),
                     using=db,
                     batch_size=REINDEX_BATCH,
                     delete_missing=delete_missing,

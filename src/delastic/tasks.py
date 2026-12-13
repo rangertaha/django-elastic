@@ -34,11 +34,13 @@ def _describe(instance):
     return f"{instance._meta.label} {instance.pk}"
 
 
-def _sync(indexer_cls, pk, using):
+def _sync(indexer_cls, model, pk, using):
     """Index the row as committed, not the in-memory instance: it may hold
     unsaved edits (``save(update_fields=...)``), later changes in the same
     transaction, or unresolved ``F()`` expressions."""
-    indexer_cls.sync_row(pk, using=using)
+    # A multi-table parent's or child's row may have another pk
+    for row_pk in indexer_cls.pks_from(model, [pk], using):
+        indexer_cls.sync_row(row_pk, using=using)
 
 
 @receiver(post_save, dispatch_uid="delastic.es_index_instance")
@@ -52,7 +54,7 @@ def es_index_instance(sender, instance, using=None, **kwargs):
         transaction.on_commit(
             partial(
                 run_logged,
-                partial(_sync, indexer_cls, instance.pk, using),
+                partial(_sync, indexer_cls, type(instance), instance.pk, using),
                 _describe(instance),
             ),
             using=using,

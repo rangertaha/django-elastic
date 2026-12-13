@@ -1665,3 +1665,115 @@ def test_bulk_update_within_the_databases_parameter_limit(
         Story.objects.bulk_update(stories, ["title"])
     assert set(Story.objects.values_list("title", flat=True)) == {"b"}
     assert len({a["_id"] for a in bulk.actions}) == 100
+
+
+# --- sixteenth round: thirteenth independent review -------------------------------
+
+from tests.testapp.models import Both, Right  # noqa: E402
+
+
+@pytest.mark.django_db
+def test_second_multi_table_parent_is_indexed_under_its_own_pk(
+    bulk, es_client, django_capture_on_commit_callbacks
+):
+    class RightIndex(ModelIndex):
+        class Meta:
+            model = Right
+            client = es_client
+            index = "rights"
+
+    class BothIndex(ModelIndex):
+        class Meta:
+            model = Both
+            client = es_client
+            index = "boths"
+
+    try:
+        with django_capture_on_commit_callbacks(execute=True):
+            lonely = Right.objects.create(y="lonely")
+        es_client.reset_mock()
+        with django_capture_on_commit_callbacks(execute=True):
+            both = Both.objects.create(x="a", y="b")
+        indexed = {
+            (c.kwargs["index"], c.kwargs["id"]): c.kwargs["document"]
+            for c in es_client.index.call_args_list
+        }
+        assert both.right_id != lonely.pk
+        assert indexed[("rights", both.right_id)]["y"] == "b"
+        assert ("rights", lonely.pk) not in indexed
+
+        # Saving the parent row updates the child's document
+        es_client.reset_mock()
+        right = Right.objects.get(pk=both.right_id)
+        right.y = "c"
+        with django_capture_on_commit_callbacks(execute=True):
+            right.save()
+        indexed = {
+            (c.kwargs["index"], c.kwargs["id"]): c.kwargs["document"]
+            for c in es_client.index.call_args_list
+        }
+        assert indexed[("boths", both.pk)]["y"] == "c"
+    finally:
+        _cleanup(Right, Both)
+
+
+@pytest.mark.django_db(databases=["default", "other"])
+def test_create_elastic_index_reads_the_write_database(bulk):
+    Story.objects.using("default").create(pk=1, title="NEW")
+    Story.objects.using("other").create(pk=1, title="OLD")
+    with mock.patch(
+        "delastic.management.commands.create_elastic_index.router.db_for_write",
+        return_value="default",
+    ):
+        call_command("create_elastic_index", "testapp.story", stdout=StringIO())
+    assert [a["_source"]["title"] for a in bulk.actions] == ["NEW"]
+    bulk.actions.clear()
+    call_command(
+        "create_elastic_index",
+        "testapp.story",
+        "--database",
+        "other",
+        "--no-prune",
+        stdout=StringIO(),
+    )
+    assert [a["_source"]["title"] for a in bulk.actions] == ["OLD"]
+
+
+@pytest.mark.django_db
+def test_removals_by_id_send_delete_signals(bulk):
+    from delastic.signals import post_delete, pre_delete
+
+    received = []
+
+    def handler(signal, sender, instance, indexer, doc_id, **kwargs):
+        assert indexer.doc_id == doc_id
+        received.append((signal, sender, instance, doc_id))
+
+    pre_delete.connect(handler, sender=ArticleIndex)
+    post_delete.connect(handler, sender=ArticleIndex)
+    try:
+        ArticleIndex._delete_ids([41])
+    finally:
+        pre_delete.disconnect(handler, sender=ArticleIndex)
+        post_delete.disconnect(handler, sender=ArticleIndex)
+    assert received == [
+        (pre_delete, ArticleIndex, None, 41),
+        (post_delete, ArticleIndex, None, 41),
+    ]
+
+
+@pytest.mark.django_db
+def test_one_failing_row_does_not_stop_a_bulk_run(bulk):
+    good = Article.objects.create(title="good", active=True)
+    bad = Article.objects.create(title="bad", active=True)
+    original = ArticleIndex.document
+
+    def document(self):
+        if self.instance.pk == bad.pk:
+            raise RuntimeError("broken clean_ method")
+        return original(self)
+
+    with mock.patch.object(ArticleIndex, "document", document):
+        indexed, _, errors = ArticleIndex.bulk_update([bad, good])
+    assert indexed == 1 and len(errors) == 1
+    assert [a["_id"] for a in bulk.actions] == [good.pk]

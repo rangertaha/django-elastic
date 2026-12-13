@@ -232,3 +232,26 @@ class Part(models.Model):
 
     class Meta:
         app_label = "testapp"
+
+
+class Left(models.Model):
+    left_id = models.AutoField(primary_key=True)
+    x = models.CharField(max_length=20, blank=True)
+
+    class Meta:
+        app_label = "testapp"
+
+
+class Right(models.Model):
+    right_id = models.AutoField(primary_key=True)
+    y = models.CharField(max_length=20, blank=True)
+
+    class Meta:
+        app_label = "testapp"
+
+
+class Both(Left, Right):
+    """Multi-table inheritance from two parents: pks differ per table."""
+
+    class Meta:
+        app_label = "testapp"

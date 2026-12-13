@@ -4,6 +4,7 @@ import argparse
 
 from django.core.exceptions import ImproperlyConfigured
 from django.core.management.base import BaseCommand, CommandError
+from django.db import router
 
 from delastic.indexer import ModelIndex
 
@@ -40,6 +41,11 @@ class Command(BaseCommand):
             default=500,
             help="Rows read and documents sent per bulk request (default: 500).",
         )
+        parser.add_argument(
+            "--database",
+            help="Database to read rows from (default: the router's write "
+            "database, so a lagging replica can't index stale rows).",
+        )
 
     def handle(self, *args, **options):
         models = list(ModelIndex.registry)
@@ -55,22 +61,28 @@ class Command(BaseCommand):
         failed = 0
         for model in models:
             failed += self.index_model(
-                model, options["batch_size"], prune=not options["no_prune"]
+                model,
+                options["batch_size"],
+                prune=not options["no_prune"],
+                database=options["database"],
             )
         if failed:
             raise CommandError(f"{failed} document(s) failed to index.")
 
-    def index_model(self, model, batch_size=500, prune=True):
-        manager = model._default_manager
-        self.stdout.write(f"Indexing: {manager.count()} - {model.__name__}...")
+    def index_model(self, model, batch_size=500, prune=True, database=None):
+        database = database or router.db_for_write(model)
+        rows = model._default_manager.using(database)
+        self.stdout.write(f"Indexing: {rows.count()} - {model.__name__}...")
         indexer_cls = ModelIndex.indexer_for_model(model)
         indexed, deleted, errors = indexer_cls.bulk_update(
-            manager.iterator(chunk_size=batch_size), chunk_size=batch_size
+            rows.iterator(chunk_size=batch_size), chunk_size=batch_size
         )
         self.stdout.write(f"  {indexed} indexed, {deleted} removed")
         if prune:
             try:
-                orphans, prune_errors = indexer_cls.prune(batch_size=batch_size)
+                orphans, prune_errors = indexer_cls.prune(
+                    using=database, batch_size=batch_size
+                )
             except ImproperlyConfigured as reason:
                 self.stderr.write(f"  Not pruning: {reason}")
             else:
