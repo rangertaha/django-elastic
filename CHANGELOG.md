@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+
+## [0.1.0] - 2026-12-13
 ### Added
 
 - **Test suite** (previously none): pytest + pytest-django covering the
@@ -102,5 +104,6 @@ release uploaded on 2016-08-03._
 - Example project (`example/`) with an RSS-fed `Article` model and
   indexer, and Sphinx documentation skeleton (`docs/`).
 
-[Unreleased]: https://github.com/rangertaha/django-elastic/compare/master...HEAD
+[Unreleased]: https://github.com/rangertaha/django-elastic/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/rangertaha/django-elastic/releases/tag/v0.1.0
 [0.0.1]: https://pypi.org/project/django-elastic/0.0.1/
