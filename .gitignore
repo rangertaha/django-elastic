@@ -69,3 +69,8 @@ target/
 # IDEs
 .idea/
 docs/_build/
+
+# Local planning notes
+plans/
+PLAN.md
+*.plan.md
