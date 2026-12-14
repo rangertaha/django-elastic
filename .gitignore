@@ -68,3 +68,4 @@ target/
 
 # IDEs
 .idea/
+docs/_build/

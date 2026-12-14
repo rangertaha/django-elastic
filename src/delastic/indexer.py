@@ -192,6 +192,7 @@ class BaseModelIndex:
         return True
 
     def save(self):
+        """Index the instance's document."""
         pre_index.send(sender=self, instance=self.instance)
 
         body = self.record
@@ -205,6 +206,7 @@ class BaseModelIndex:
         post_index.send(sender=self, instance=self.instance)
 
     def delete(self):
+        """Remove the instance's document from the index."""
         pre_delete.send(sender=self, instance=self.instance)
 
         # A save of a non-indexable instance deletes a document that may
@@ -221,6 +223,7 @@ class BaseModelIndex:
 
     @classmethod
     def search(cls, es=None, index=None):
+        """Return a ``Search`` for this indexer's client and index."""
         return Search(
             using=es or cls._meta.es,
             index=index or cls._meta.index,
@@ -228,4 +231,4 @@ class BaseModelIndex:
 
 
 class ModelIndex(BaseModelIndex, metaclass=IndexMeta):
-    pass
+    """Base class for indexers. Subclass it with a ``Meta`` naming the model."""

@@ -2,8 +2,7 @@
 
 from django.dispatch import Signal
 
-# Signal arguments (formerly declared via ``providing_args``, removed in
-# Django 4.0): instance, indexer
+# Sent with sender=<indexer instance> and instance=<model instance>.
 pre_index = Signal()
 post_index = Signal()
 
