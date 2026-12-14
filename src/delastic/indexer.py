@@ -27,7 +27,7 @@ def default_client():
     return Elasticsearch(hosts=elastic_hosts())
 
 
-DSL_TO_DJANGO_FIELDS = {
+DSL_TO_DJANGO_FIELDS: dict[type, list[type]] = {
     Text: [CharField, TextField],
     Date: [DateField, DateTimeField],
     Integer: [],
