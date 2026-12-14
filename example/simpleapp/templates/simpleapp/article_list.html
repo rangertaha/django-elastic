@@ -6,7 +6,7 @@
              style="margin-top: 20px;">
             <div class="input-group">
                 <span class="input-group-addon">Search</span>
-                <input type="text" class="form-control" nam="q" id="q">
+                <input type="text" class="form-control" name="q" id="q">
             </div>
         </div>
 
@@ -23,7 +23,7 @@
                     <h4 class="media-heading">
                         <a href="{{ article.url }}">{{ article.title }}</a>
                     </h4>
-                    {{ article.desc|safe|truncatechars:500 }}
+                    {{ article.desc|striptags|truncatechars:500 }}
                 </div>
             </div>
         {% endfor %}
