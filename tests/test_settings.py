@@ -31,3 +31,24 @@ def test_elastic_hosts_passes_through_full_urls():
             "https://node1:9200",
             "http://localhost:9200",
         ]
+
+
+def test_elastic_hosts_accepts_a_single_string():
+    with mock.patch.dict(delastic_settings.DJANGO_ELASTIC, {"hosts": "es1"}):
+        assert delastic_settings.elastic_hosts() == ["http://es1:9200"]
+
+
+def test_elastic_hosts_keeps_explicit_port():
+    overrides = {"hosts": ["es1:9201", "[::1]:9202", "[::1]"]}
+    with mock.patch.dict(delastic_settings.DJANGO_ELASTIC, overrides):
+        assert delastic_settings.elastic_hosts() == [
+            "http://es1:9201",
+            "http://[::1]:9202",
+            "http://[::1]:9200",
+        ]
+
+
+def test_elastic_hosts_passes_through_node_dicts():
+    node = {"host": "es1", "port": 9200, "scheme": "https"}
+    with mock.patch.dict(delastic_settings.DJANGO_ELASTIC, {"hosts": [node]}):
+        assert delastic_settings.elastic_hosts() == [node]
