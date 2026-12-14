@@ -3,29 +3,21 @@
 from django.core.management.base import BaseCommand
 
 from delastic.indexer import ModelIndex
+from delastic.tasks import update_index
 
 
 class Command(BaseCommand):
-    """Indexes the django models in elasticesearch"""
-
-    help = __doc__
+    help = "Indexes every instance of the models that have an indexer."
 
     def index_model(self, model):
-        self.stdout.write(f"Indexing: {model.objects.count()} - {model.__name__}...")
-        for instance in model.objects.all():
+        manager = model._default_manager
+        self.stdout.write(f"Indexing: {manager.count()} - {model.__name__}...")
+        for instance in manager.iterator():
             indexer = ModelIndex.indexer_for_instance(instance)
             if indexer is not None:
-                indexable_func = getattr(indexer, "indexable", None)
-                if callable(indexable_func):
-                    if indexable_func():
-                        indexer.save()
-                    else:
-                        indexer.delete()
-                else:
-                    indexer.save()
+                update_index(indexer)
 
     def handle(self, **options):
-        model_types = ModelIndex.registry.keys()
-        for model in model_types:
+        for model in list(ModelIndex.registry):
             if not isinstance(model, str):
                 self.index_model(model)

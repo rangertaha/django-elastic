@@ -19,7 +19,7 @@ jobs:
           python-version: '3.12'
 
       - run: |
-          pip install build twine validate-pyproject[all]
+          pip install build twine 'validate-pyproject[all]'
           validate-pyproject pyproject.toml
           python -m build
 
@@ -70,8 +70,8 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           awk -v v="$version" '
-            $0 ~ "^## \\[?" v "\\]?( |$)" { found = 1; next }
-            found && /^## / { exit }
+            $0 ~ "^## \\[" v "\\]" { found = 1; next }
+            found && /^## \[/ { exit }
             found { print }
           ' CHANGELOG.md > notes.md
           if [ ! -s notes.md ]; then

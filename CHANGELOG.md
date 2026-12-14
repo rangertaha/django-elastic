@@ -7,103 +7,81 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-
-## [0.1.0] - 2026-12-13
-### Added
-
-- **Test suite** (previously none): pytest + pytest-django covering the
-  indexer registry and model-to-mapping translation, document cleaning,
-  save/delete with signals, the settings host normalization, app config
-  loading, and both management commands. All Elasticsearch interaction is
-  mocked — the suite runs fully offline. Coverage of `delastic` went from
-  0% to 97%.
-- **CI workflow** (`.github/workflows/ci.yml`): pytest, Ruff (lint +
-  format check), and mypy across Python 3.12 / 3.13 / 3.14 on pushes and
-  pull requests to `master`.
-- GitHub Actions workflow to publish to PyPI via Trusted Publishing (OIDC)
-  on release (`.github/workflows/publish.yml`).
-- Ruff lint/format and mypy configuration in `pyproject.toml`, plus a
-  `dev` dependency group (pytest, pytest-django, pytest-cov, ruff, mypy).
-- Lightweight type annotations for the metaclass-injected indexer
-  attributes (`_meta`, `fields`, `registry`) so mypy passes cleanly.
+## [0.2.0] - 2026-12-13
 
 ### Changed
 
-- **Moved the package to the `src/` layout** (`delastic/` →
-  `src/delastic/`). The installed import path is unchanged
-  (`import delastic`); packaging, the example project, and docs were
-  updated accordingly.
-- **Restructured the README**: what-it-is / install / quickstart within the
-  first screenful, plus CI, PyPI, Python-version, and license badges, and a
-  roadmap section flagging the unimplemented search view and
-  `create_elastic_mapping` stub.
-- Reformatted the codebase with `ruff format` and applied mechanical
-  `ruff check --fix` cleanups (import sorting, modern syntax).
-- **Python target raised to 3.12+** (SPEC 0): `requires-python = ">=3.12"`,
-  classifiers now 3.12 / 3.13 / 3.14, and Ruff `target-version = "py312"`.
-  Developed and smoke-tested on Python 3.14.
-- **Dependencies bumped**: Django `>=5.2,<6.0` (5.2 LTS line; resolves to
-  5.2.16) and elasticsearch `>=9.0,<10.0` (resolves to 9.4.1).
-- Modernized code to the new baseline via pyupgrade (Ruff `UP` rules):
-  removed `# -*- coding: utf-8 -*-` cookies, `class Foo(object)` →
-  `class Foo:`, `str.format` → f-strings, and `datetime.now(timezone.utc)` →
-  `datetime.now(UTC)`.
-- **Python 2 → Python 3.** Modernized the whole codebase: `print`
-  statements → `print()`, `__unicode__` → `__str__`, `dict.iteritems()` →
-  `dict.items()`, `super(Cls, self)` → `super()`, `__metaclass__` →
-  `metaclass=`, and bare `except:` → `except Exception:`.
-- **Django 1.9 → Django 4.2–5.2 (LTS).** `MIDDLEWARE_CLASSES` → `MIDDLEWARE`,
-  `django.conf.urls.url` → `django.urls.path`, removed `Signal(providing_args=…)`
-  (removed in Django 4.0), `default_app_config` removed (auto-detected since
-  3.2), dropped `TEMPLATE_DEBUG`/`USE_L10N`, set `USE_TZ = True` and
-  `DEFAULT_AUTO_FIELD`.
-- **elasticsearch 2.x → 8.18–9.x.** Switched from the standalone
-  `elasticsearch-dsl` package to the bundled `elasticsearch.dsl`
-  (`String` → `Text`, `InnerObjectWrapper` → `InnerDoc`, `DocType` →
-  `Document`). Dropped the removed mapping `doc_type` parameter from
-  `index`/`delete`/`Search`, switched `body=` → `document=`, and added scheme
-  normalization so hosts resolve to node URLs (e.g. `http://localhost:9200`).
-- Timestamps are now timezone-aware (`datetime.now(timezone.utc)`).
-- Migrated from `setup.py` to a PEP 621 `pyproject.toml` (setuptools
-  backend) and completed the metadata (keywords, changelog URL, SPDX
-  license expression per PEP 639).
-- Trimmed the sdist (no built docs HTML or `.pyc` files) and added project URLs.
-
-### Fixed
-
-- **License metadata mismatch**: `pyproject.toml` declared BSD-3-Clause
-  while the repository `LICENSE` file has always been MIT (2016,
-  rangertaha). The metadata and classifiers now say MIT; the `LICENSE`
-  file itself is untouched.
-
-### Removed
-
-- 19 unused imports (Ruff F401) across `delastic/indexer.py`, the
-  management commands, and the example app. Imports kept for their
-  side effects (indexer registration, package re-exports) are now
-  explicitly marked with `noqa` and a comment.
-- Dead code in the example `get_articles` command (unused `image` /
-  `description` locals and the now-unneeded BeautifulSoup import).
-
-## [0.0.1] - 2016-08-03
-
-_Reconstructed from git history (2016-07-18 – 2016-08-06) and the PyPI
-release uploaded on 2016-08-03._
+- The signal receivers are no longer re-exported from the `delastic` package.
+  Import them from `delastic.tasks` if you need them.
+- `delete()` only ignores a missing document. Connection and other errors from
+  Elasticsearch now raise instead of being silently dropped.
+- Integer, boolean, float and decimal model fields, and subclasses of the
+  mapped fields like `SlugField` and `URLField`, are now mapped and indexed.
+  Limit them with `Meta.fields` or `Meta.exclude`.
+- Packaging moved to hatchling, with a committed `uv.lock`. Django 5.2.20 and
+  elasticsearch 9.6 are the new minimum versions.
 
 ### Added
 
-- Initial release: `ModelIndex` indexer that maps Django models to
-  Elasticsearch documents, with `clean_<field>` overrides and an
-  `indexable()` hook.
-- Automatic index sync via `post_save`/`post_delete` signal receivers.
-- Indexing lifecycle signals (`pre_index`, `post_index`, `pre_delete`,
-  `post_delete`, and mapping variants).
-- Management commands `create_elastic_index` and `create_elastic_mapping`
-  (the latter a stub).
-- `DJANGO_ELASTIC` settings with defaults (hosts, port, index).
-- Example project (`example/`) with an RSS-fed `Article` model and
-  indexer, and Sphinx documentation skeleton (`docs/`).
+- Indexer modules named `indexer.py` or `indexers.py` in installed apps are
+  imported on startup.
+- `create_elastic_mapping` creates the index and mapping for every indexer.
+- `delastic.__version__`.
+- Docs site built with Sphinx and Furo.
+- CodeQL, Dependabot, pip-audit and a docs build in CI.
 
-[Unreleased]: https://github.com/rangertaha/django-elastic/compare/v0.1.0...HEAD
+### Fixed
+
+- `Meta.fields` and `Meta.exclude` were ignored.
+- Fields declared on an indexer were dropped unless the model had a field of
+  the same name.
+- `import delastic` needed configured Django settings.
+- `create_elastic_index` failed for models without an `objects` manager, and
+  loaded every row into memory.
+- A string in `DJANGO_ELASTIC["hosts"]` was split into characters, and
+  `host:port` got a second port added.
+- The example template rendered feed HTML unescaped.
+
+## [0.1.0] - 2026-12-13
+
+### Added
+
+- Test suite with pytest and pytest-django. Elasticsearch is mocked, so it
+  runs without a cluster.
+- CI with ruff, mypy and the tests on Python 3.12, 3.13 and 3.14.
+- Publishing to PyPI with trusted publishing on version tags.
+
+### Changed
+
+- Python 3.12+ and Django 5.2. Python 2 and Django 1.9 code was ported.
+- elasticsearch 9.x with the bundled `elasticsearch.dsl` instead of the
+  separate `elasticsearch-dsl` package, without mapping types.
+- Hosts in `DJANGO_ELASTIC` are turned into node URLs, with a new `scheme`
+  setting.
+- Timestamps are timezone aware.
+- Moved the package to a `src/` layout and from `setup.py` to `pyproject.toml`.
+
+### Fixed
+
+- The package metadata said BSD-3-Clause while `LICENSE` is MIT.
+
+### Removed
+
+- Unused imports and dead code in the example app.
+
+## [0.0.1] - 2016-08-03
+
+### Added
+
+- `ModelIndex` to map Django models to Elasticsearch documents, with
+  `clean_<field>` methods and an `indexable()` hook.
+- Indexing on `post_save` and removal on `post_delete`.
+- `pre_index`, `post_index`, `pre_delete` and `post_delete` signals.
+- `create_elastic_index` and `create_elastic_mapping` commands.
+- `DJANGO_ELASTIC` settings for hosts, port and index.
+- Example project in `example/`.
+
+[Unreleased]: https://github.com/rangertaha/django-elastic/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/rangertaha/django-elastic/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/rangertaha/django-elastic/releases/tag/v0.1.0
 [0.0.1]: https://pypi.org/project/django-elastic/0.0.1/

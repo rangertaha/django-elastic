@@ -25,3 +25,25 @@ class Plain(models.Model):
 
     class Meta:
         app_label = "testapp"
+
+
+class Typed(models.Model):
+    """Model with one field of each type the indexer maps."""
+
+    name = models.CharField(max_length=100, blank=True, default="")
+    slug = models.SlugField(blank=True, default="")
+    count = models.IntegerField(default=0)
+    small = models.PositiveSmallIntegerField(default=0)
+    big = models.BigIntegerField(default=0)
+    ratio = models.FloatField(default=0)
+    price = models.DecimalField(max_digits=8, decimal_places=2, default=0)
+    flag = models.BooleanField(default=False)
+    day = models.DateField(null=True, blank=True)
+    stamp = models.DateTimeField(null=True, blank=True)
+    skipped = models.TextField(blank=True, default="")
+    article = models.ForeignKey(Article, null=True, on_delete=models.SET_NULL)
+
+    items = models.Manager()
+
+    class Meta:
+        app_label = "testapp"

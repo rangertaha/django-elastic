@@ -1,21 +1,18 @@
-"""Delete the index and create a new mapping in Elasticsearch.
-
-.. warning::
-    Not implemented yet. Running this command is currently a no-op; the
-    mapping is created lazily by the indexers instead. Kept as a stub so
-    the documented command name remains stable.
-"""
+"""Create or update the Elasticsearch mapping of each registered indexer."""
 
 from django.core.management.base import BaseCommand
 
+from delastic.indexer import ModelIndex
+
 
 class Command(BaseCommand):
-    """Deletes the index and creates a new mapping (not implemented yet)."""
-
-    help = __doc__
+    help = "Creates the index and mapping in Elasticsearch for every indexer."
 
     def handle(self, *args, **options):
-        # TODO: rebuild the Elasticsearch mapping from the indexer registry
-        # (see delastic.indexer.IndexMeta.init). Intentionally a no-op for
-        # now -- flagged rather than implemented.
-        pass
+        for model, indexer in list(ModelIndex.registry.items()):
+            if isinstance(model, str):
+                continue
+            self.stdout.write(
+                f"Mapping: {indexer.__name__} -> index {indexer._meta.index}"
+            )
+            indexer.init()

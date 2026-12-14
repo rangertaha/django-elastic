@@ -9,7 +9,7 @@ __pycache__/
 # Distribution / packaging
 .Python
 env/
-.venv/
+.venv*/
 venv/
 /build/
 develop-eggs/
@@ -68,3 +68,9 @@ target/
 
 # IDEs
 .idea/
+docs/_build/
+
+# Local planning notes
+plans/
+PLAN.md
+*.plan.md
