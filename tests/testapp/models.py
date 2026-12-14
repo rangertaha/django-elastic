@@ -43,5 +43,7 @@ class Typed(models.Model):
     skipped = models.TextField(blank=True, default="")
     article = models.ForeignKey(Article, null=True, on_delete=models.SET_NULL)
 
+    items = models.Manager()
+
     class Meta:
         app_label = "testapp"

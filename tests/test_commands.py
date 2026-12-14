@@ -5,7 +5,7 @@ from io import StringIO
 import pytest
 from django.core.management import call_command
 
-from tests.testapp.models import Article
+from tests.testapp.models import Article, Typed
 
 pytestmark = pytest.mark.django_db
 
@@ -25,6 +25,16 @@ class TestCreateElasticIndex:
         es_client.index.assert_called_once()
         assert es_client.index.call_args.kwargs["id"] == indexed.pk
         es_client.delete.assert_called_once()
+
+    def test_model_without_objects_manager(self, es_client):
+        typed = Typed.items.create(name="x")
+        es_client.reset_mock()
+
+        out = StringIO()
+        call_command("create_elastic_index", stdout=out)
+
+        assert "Indexing: 1 - Typed" in out.getvalue()
+        assert es_client.index.call_args.kwargs["id"] == typed.pk
 
     def test_no_instances_is_a_clean_run(self, es_client):
         es_client.reset_mock()

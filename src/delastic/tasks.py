@@ -6,30 +6,26 @@ from django.dispatch import receiver
 from .indexer import ModelIndex
 
 
+def update_index(indexer):
+    """Index the instance, or remove it if ``indexable()`` returns False."""
+    indexable = getattr(indexer, "indexable", None)
+    if callable(indexable) and not indexable():
+        indexer.delete()
+    else:
+        indexer.save()
+
+
 @receiver(post_save)
 def es_index_instance(sender, instance, created, **kwargs):
-    """Signal receiver function for Creating/Indexing a model into
-    elasticsearch
-
-    """
+    """Index a model instance when it is saved."""
     indexer = ModelIndex.indexer_for_instance(instance)
     if indexer is not None:
-        indexable_func = getattr(indexer, "indexable", None)
-        if callable(indexable_func):
-            if indexable_func():
-                indexer.save()
-            else:
-                indexer.delete()
-        else:
-            indexer.save()
+        update_index(indexer)
 
 
 @receiver(post_delete)
 def es_delete_instance(sender, instance, **kwargs):
-    """Signal receiver function for removing indexed models from
-    elasticsearch
-
-    """
+    """Remove a model instance from the index when it is deleted."""
     indexer = ModelIndex.indexer_for_instance(instance)
     if indexer is not None:
         indexer.delete()
