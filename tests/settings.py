@@ -1,7 +1,7 @@
 """Minimal Django settings for the django-elastic test suite.
 
-No live Elasticsearch is ever contacted: every test replaces the client
-with a mock (see ``tests/conftest.py``).
+The test indexers use a mocked Elasticsearch client (see
+``tests/testapp/indexers.py``), so no cluster is needed.
 """
 
 SECRET_KEY = "test-secret-key-not-for-production"
