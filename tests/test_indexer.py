@@ -5,6 +5,8 @@ from unittest import mock
 
 import pytest
 from django.db import models
+from elasticsearch import ConnectionError as ESConnectionError
+from elasticsearch import NotFoundError
 from elasticsearch.dsl import Boolean, Date, Mapping, Search, Text
 
 from delastic import indexer as indexer_module
@@ -176,9 +178,9 @@ class TestSaveDelete:
         assert kwargs["index"] == "test-articles"
         assert kwargs["id"] == article.pk
 
-    def test_delete_swallows_client_errors(self, es_client):
+    def test_delete_ignores_missing_document(self, es_client):
         article = Article.objects.create(title="x")
-        es_client.delete.side_effect = Exception("boom")
+        es_client.delete.side_effect = NotFoundError("not found", mock.Mock(), {})
         seen = []
 
         def on_pre(sender, **kwargs):
@@ -190,12 +192,18 @@ class TestSaveDelete:
         pre_delete.connect(on_pre)
         post_delete.connect(on_post)
         try:
-            # Must not raise, and must still emit both signals.
             ArticleIndex(article).delete()
         finally:
             pre_delete.disconnect(on_pre)
             post_delete.disconnect(on_post)
         assert seen == ["pre", "post"]
+
+    def test_delete_raises_connection_errors(self, es_client):
+        article = Article.objects.create(title="x")
+        es_client.delete.side_effect = ESConnectionError("refused")
+
+        with pytest.raises(ESConnectionError):
+            ArticleIndex(article).delete()
 
     def test_clean_id_sets_content_type(self, es_client):
         article = Article.objects.create(title="x")

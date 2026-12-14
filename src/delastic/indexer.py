@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from typing import Any, ClassVar
 
 from django.db import models
-from elasticsearch import Elasticsearch
+from elasticsearch import Elasticsearch, NotFoundError
 from elasticsearch.dsl import (
     Boolean,
     Date,
@@ -207,12 +207,14 @@ class BaseModelIndex:
     def delete(self):
         pre_delete.send(sender=self, instance=self.instance)
 
+        # A save of a non-indexable instance deletes a document that may
+        # never have been indexed.
         try:
             self._meta.es.delete(
                 index=self._meta.index,
                 id=self.clean_id(),
             )
-        except Exception:
+        except NotFoundError:
             pass
 
         post_delete.send(sender=self, instance=self.instance)
