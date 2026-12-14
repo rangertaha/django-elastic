@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 name = "django-elastic"
 dynamic = ["version"]
 description = "Django models mapping and flexible indexer for Elasticsearch."
-readme = "README.rst"
+readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -68,14 +68,14 @@ packages = ["src/delastic"]
 
 [tool.hatch.build.targets.sdist]
 include = [
-    "src/delastic",
-    "tests",
-    "docs",
-    "CHANGELOG.md",
-    "README.rst",
-    "LICENSE",
+    "/src/delastic",
+    "/tests",
+    "/docs",
+    "/CHANGELOG.md",
+    "/README.md",
+    "/LICENSE",
 ]
-exclude = ["docs/_build"]
+exclude = ["/docs/_build"]
 
 [tool.ruff]
 target-version = "py312"
