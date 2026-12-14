@@ -1,14 +1,18 @@
 """Map Django models to Elasticsearch documents and index them."""
 
+import inspect
 import re
 from datetime import UTC, datetime
 from typing import Any, ClassVar
 
-from django.db.models import CharField, DateField, DateTimeField, TextField
+from django.db import models
 from elasticsearch import Elasticsearch
 from elasticsearch.dsl import (
     Boolean,
     Date,
+    Double,
+    Field,
+    Float,
     Integer,
     Long,
     Mapping,
@@ -27,13 +31,18 @@ def default_client():
     return Elasticsearch(hosts=elastic_hosts())
 
 
-DSL_TO_DJANGO_FIELDS: dict[type, list[type]] = {
-    Text: [CharField, TextField],
-    Date: [DateField, DateTimeField],
-    Integer: [],
-    Long: [],
-    Boolean: [],
-}
+# Checked in order with isinstance, so subclasses come before their bases
+# (BigIntegerField is an IntegerField, DateTimeField is a DateField).
+FIELD_TYPES: list[tuple[type[models.Field], type[Field]]] = [
+    (models.BooleanField, Boolean),
+    (models.BigIntegerField, Long),
+    (models.IntegerField, Integer),
+    (models.FloatField, Float),
+    (models.DecimalField, Double),
+    (models.DateField, Date),
+    (models.CharField, Text),
+    (models.TextField, Text),
+]
 
 
 class IndexMeta(type):
@@ -52,41 +61,39 @@ class IndexMeta(type):
         if not hasattr(cls, "registry"):
             cls.registry = {}
         else:
-            # Add cls to the registry
             if cls._meta.model:
                 cls.registry[cls._meta.model] = cls
 
-            # Create and add mapping to the registry
             mapping, created = cls._get_mapping(cls._meta.doc_type)
             cls.registry[cls._meta.doc_type] = mapping
 
             if created and cls._meta.model:
-                # Build the mapping from the django model
                 cls._update_mapping_from_model(cls._meta.model)
-
-                # Update the mapping from the indexer model
                 cls._update_mapping_from_indexer()
 
             cls.fields = cls._mapping_fields()
 
         super().__init__(name, bases, dct)
 
+    def _wants_field(cls, name):
+        if cls._meta.fields and name not in cls._meta.fields:
+            return False
+        return name not in cls._meta.exclude
+
     def _update_mapping_from_model(cls, model):
-        mapping = cls.registry.get(cls._meta.doc_type, None)
+        mapping = cls.registry[cls._meta.doc_type]
         for field in model._meta.get_fields():
+            if field.auto_created:
+                continue
             name, value = cls._translate_field(field)
-            if name and value and mapping:
+            if name and value and cls._wants_field(name):
                 mapping.field(name, value())
-        cls.registry[cls._meta.doc_type] = mapping
 
     def _update_mapping_from_indexer(cls):
-        mapping = cls.registry.get(cls._meta.doc_type, None)
-        fields = cls._mapping_fields().keys()
-        for field in fields:
-            cls_field = getattr(cls, field, None)
-            if cls_field and mapping is not None:
-                mapping.field(field, cls_field)
-        cls.registry[cls._meta.doc_type] = mapping
+        mapping = cls.registry[cls._meta.doc_type]
+        for name, value in inspect.getmembers(cls, lambda v: isinstance(v, Field)):
+            if name not in cls._meta.exclude:
+                mapping.field(name, value)
 
     def _get_mapping(cls, doc_type):
         """Gets or creates a mapping object"""
@@ -96,9 +103,9 @@ class IndexMeta(type):
         return Mapping(), True
 
     def _translate_field(cls, field):
-        for key, values in DSL_TO_DJANGO_FIELDS.items():
-            if type(field) in values:
-                return field.name, key
+        for django_field, dsl_field in FIELD_TYPES:
+            if isinstance(field, django_field):
+                return field.name, dsl_field
         return None, None
 
     def _mapping_fields(cls):
@@ -164,16 +171,10 @@ class BaseModelIndex:
                 attrvalue = clean_func()
                 if self._valid(attrvalue, field):
                     self.record[field] = attrvalue
-                else:
-                    # raise error, function is not return correct value
-                    pass
             else:
                 instance_field = getattr(self.instance, field, None)
                 if self._valid(instance_field, field):
                     self.record[field] = instance_field
-                else:
-                    # Error field value does not match the mapping value type
-                    pass
 
     def clean_id(self):
         if self.instance:

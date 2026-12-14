@@ -5,13 +5,13 @@ from unittest import mock
 
 import pytest
 from django.db import models
-from elasticsearch.dsl import Date, Mapping, Search, Text
+from elasticsearch.dsl import Boolean, Date, Mapping, Search, Text
 
 from delastic import indexer as indexer_module
 from delastic.indexer import ModelIndex, default_client
 from delastic.signals import post_delete, post_index, pre_delete, pre_index
-from tests.testapp.indexers import ArticleIndex
-from tests.testapp.models import Article, Plain
+from tests.testapp.indexers import ArticleIndex, TypedIndex
+from tests.testapp.models import Article, Plain, Typed
 
 
 class TestRegistry:
@@ -45,15 +45,39 @@ class TestRegistry:
 
 class TestMapping:
     def test_mapping_built_from_model_fields(self):
-        # CharField/TextField -> text, DateTimeField -> date; other field
-        # types are not auto-mapped.
         fields = ArticleIndex.fields
         assert fields["title"]["type"] == "text"
         assert fields["desc"]["type"] == "text"
         assert fields["created"]["type"] == "date"
-        assert "url" not in fields  # URLField is not auto-translated
-        assert "views" not in fields
-        assert "active" not in fields
+
+    def test_meta_fields_limits_the_mapping(self):
+        assert set(ArticleIndex.fields) == {"title", "desc", "created"}
+
+    def test_meta_exclude_drops_fields(self):
+        assert "skipped" not in TypedIndex.fields
+        assert "hidden" not in TypedIndex.fields
+
+    def test_field_types_include_subclasses_and_numbers(self):
+        fields = TypedIndex.fields
+        assert fields["name"]["type"] == "text"
+        assert fields["slug"]["type"] == "text"
+        assert fields["count"]["type"] == "integer"
+        assert fields["small"]["type"] == "integer"
+        assert fields["big"]["type"] == "long"
+        assert fields["ratio"]["type"] == "float"
+        assert fields["price"]["type"] == "double"
+        assert fields["flag"]["type"] == "boolean"
+        assert fields["day"]["type"] == "date"
+        assert fields["stamp"]["type"] == "date"
+
+    def test_auto_primary_key_and_relations_not_mapped(self):
+        assert "id" not in TypedIndex.fields
+        assert "article" not in TypedIndex.fields
+
+    def test_declared_field_without_model_field_is_mapped(self):
+        assert TypedIndex.fields["label"]["type"] == "keyword"
+        record = TypedIndex(Typed(name="a", slug="b")).record
+        assert record["label"] == "a/b"
 
     def test_indexer_field_overrides_model_mapping(self):
         # ArticleIndex declares title = Text(analyzer="keyword").
@@ -66,12 +90,13 @@ class TestMapping:
         name, dsl = ArticleIndex._translate_field(Article._meta.get_field("created"))
         assert (name, dsl) == ("created", Date)
 
-        # Untranslatable fields return (None, None).
-        assert ArticleIndex._translate_field(Article._meta.get_field("active")) == (
-            None,
-            None,
-        )
-        assert ArticleIndex._translate_field(models.SlugField(name="s")) == (
+        name, dsl = ArticleIndex._translate_field(Article._meta.get_field("active"))
+        assert (name, dsl) == ("active", Boolean)
+
+        name, dsl = ArticleIndex._translate_field(models.SlugField(name="s"))
+        assert (name, dsl) == ("s", Text)
+
+        assert ArticleIndex._translate_field(models.UUIDField(name="u")) == (
             None,
             None,
         )
